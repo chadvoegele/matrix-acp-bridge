@@ -24,7 +24,12 @@ import type {
 } from "./crypto-contracts.js";
 import type { RenderedMatrixPart } from "./response-rendering.js";
 import { renderMatrixText } from "./matrix-text-rendering.js";
-import { matrixHtmlContent, type MatrixHtmlBody, type MatrixOutputRouting } from "./matrix-message-content.js";
+import {
+  matrixHtmlContent,
+  matrixTextContent,
+  type MatrixHtmlBody,
+  type MatrixOutputRouting,
+} from "./matrix-message-content.js";
 import type { MatrixSafeHtml } from "./matrix-html.js";
 import type { MatrixCryptoAdapter } from "./crypto-contracts.js";
 
@@ -1490,9 +1495,11 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
     }
 
     const rendered =
-      part.formattedBody === undefined
-        ? { ...part, ...renderMatrixText(part.content.body) }
-        : { ...part, body: part.content.body, formattedBody: part.formattedBody };
+      part.plainText === true
+        ? { ...part, body: part.content.body, formattedBody: undefined }
+        : part.formattedBody === undefined
+          ? { ...part, ...renderMatrixText(part.content.body) }
+          : { ...part, body: part.content.body, formattedBody: part.formattedBody };
     const content = this.#outputContent(rendered);
     await this.#sendTextContent(part.roomId, content, part.transactionId);
   }
@@ -1521,11 +1528,13 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
   }
 
   #outputContent(
-    body: MatrixHtmlBody & MatrixOutputRouting,
+    body: (MatrixHtmlBody | { body: string; formattedBody: undefined }) & MatrixOutputRouting,
     targetEventId?: MatrixEventId,
   ): Readonly<Record<string, unknown>> {
     try {
-      return matrixHtmlContent(body, targetEventId);
+      return body.formattedBody === undefined
+        ? { ...matrixTextContent(body.body, body) }
+        : matrixHtmlContent(body, targetEventId);
     } catch {
       throw new MatrixAdapterError("send_message", "The Matrix thread routing is invalid", permanentFailure());
     }
