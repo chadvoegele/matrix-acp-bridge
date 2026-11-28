@@ -122,6 +122,13 @@ void test("renders every response kind with exact fallback and status text", () 
   assert.equal(methodError[0]?.content.body, RESPONSE_TEXT.error);
 });
 
+void test("uses the server prompt error message and falls back when it is blank", () => {
+  const error = { kind: "method_error", operation: "session_prompt", fatal: false } as const;
+  const message = "  Try <again> **later**.\n";
+  assert.equal(render({ ...error, message })[0]?.content.body, message);
+  assert.equal(render({ ...error, message: "  " })[0]?.content.body, RESPONSE_TEXT.error);
+});
+
 void test("synthetic descriptors ignore supplied text and reject unknown or inherited response kinds", () => {
   for (const kind of ["empty", "busy", "oversized", "reset", "unknown_thread", "thread_reset_guidance"] as const) {
     assert.equal(render({ kind, text: "must not replace guidance" })[0]?.content.body, RESPONSE_TEXT[kind]);

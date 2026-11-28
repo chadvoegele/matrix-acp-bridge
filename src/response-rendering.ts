@@ -421,6 +421,10 @@ function descriptorFromOutcome(outcome: RenderableResponse): {
 }
 
 function normalizeResponseText(outcome: RenderableResponse, maxOutputBytes: number): NormalizedResponseText {
+  if (outcome.kind === "method_error" && outcome.operation === "session_prompt" && outcome.message?.trim()) {
+    return { responseKind: "error", text: truncateAgentText(outcome.message, maxOutputBytes) };
+  }
+
   const descriptor = descriptorFromOutcome(outcome);
   const { responseKind, agentText } = descriptor;
 
