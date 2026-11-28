@@ -122,13 +122,10 @@ void test("renders every response kind with exact fallback and status text", () 
   assert.equal(methodError[0]?.content.body, RESPONSE_TEXT.error);
 });
 
-void test("renders server prompt errors literally and falls back for blank messages", () => {
+void test("uses the server prompt error message and falls back when it is blank", () => {
   const error = { kind: "method_error", operation: "session_prompt", fatal: false } as const;
   const message = "  Try <again> **later**.\n";
-  const [part] = render({ ...error, message });
-  assert.equal(part?.content.body, message);
-  assert.equal(part?.plainText, true);
-  assert.equal(part?.formattedBody, undefined);
+  assert.equal(render({ ...error, message })[0]?.content.body, message);
   assert.equal(render({ ...error, message: "  " })[0]?.content.body, RESPONSE_TEXT.error);
 });
 

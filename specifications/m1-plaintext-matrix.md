@@ -427,9 +427,8 @@ exactly-once delivery, or automatic history pagination.
 ## Failure and shutdown behavior
 
 The Matrix SDK owns homeserver reconnect and backoff. A healthy-transport
-`session/prompt` JSON-RPC error displays the ACP server’s `error.message` as
-plain text in the conversation, with wording and whitespace preserved subject
-to output limits. A missing or blank
+`session/prompt` JSON-RPC error displays the ACP server’s `error.message`
+using the normal reply rendering and output limits. A missing or blank
 message and unknown stop reasons produce `[agent error]`. These errors do not
 poison later turns. ACP servers should send user-facing messages; error data
 and messages from other methods are not published. ACP stdio EOF,

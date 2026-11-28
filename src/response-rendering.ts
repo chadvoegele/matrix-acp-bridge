@@ -44,7 +44,6 @@ export interface RenderedMatrixPart extends MatrixOutputRouting {
   readonly partCount: number;
   readonly transactionId: MatrixTransactionId;
   readonly content: MatrixTextMessageContent;
-  readonly plainText?: true;
   /** Pre-rendered thread HTML preserves references defined in another part. */
   readonly formattedBody?: MatrixSafeHtml;
 }
@@ -371,7 +370,6 @@ export function computeMatrixTransactionId(
 interface NormalizedResponseText {
   readonly responseKind: MatrixResponseKind;
   readonly text: string;
-  readonly plainText?: true;
 }
 
 function stopReasonKind(stopReason: AcpStopReason): MatrixResponseKind {
@@ -422,15 +420,10 @@ function descriptorFromOutcome(outcome: RenderableResponse): {
   };
 }
 
-function promptErrorMessage(outcome: RenderableResponse): string | undefined {
-  if (outcome.kind !== "method_error" || outcome.operation !== "session_prompt") return undefined;
-  return outcome.message?.trim() ? outcome.message : undefined;
-}
-
 function normalizeResponseText(outcome: RenderableResponse, maxOutputBytes: number): NormalizedResponseText {
-  const message = promptErrorMessage(outcome);
-  if (message !== undefined)
-    return { responseKind: "error", text: truncateAgentText(message, maxOutputBytes), plainText: true };
+  if (outcome.kind === "method_error" && outcome.operation === "session_prompt" && outcome.message?.trim()) {
+    return { responseKind: "error", text: truncateAgentText(outcome.message, maxOutputBytes) };
+  }
 
   const descriptor = descriptorFromOutcome(outcome);
   const { responseKind, agentText } = descriptor;
@@ -478,19 +471,16 @@ function renderFromRequest(request: RenderMatrixResponseRequest): RenderedMatrix
   };
   // Room mode keeps its established body budget and wire shape. Thread parts
   // include Markdown HTML and relations in their full serialized payload budget.
+  const references = request.threadRootEventId === undefined ? {} : markdownReferences(normalized.text);
   const threaded = request.threadRootEventId !== undefined;
-  const references = threaded && !normalized.plainText ? markdownReferences(normalized.text) : {};
   const render = (body: string) => renderMatrixText(body, references);
   const renderPart = (body: string) => renderMatrixMultipartText(body, references);
-  const measure = normalized.plainText
-    ? (body: string): number => utf8ByteLength(JSON.stringify(matrixTextContent(body, routing)))
-    : threaded
-      ? (body: string): number => matrixHtmlContentBytes({ ...render(body), ...routing })
-      : utf8ByteLength;
-  const measurePart =
-    threaded && !normalized.plainText
-      ? (body: string): number => matrixHtmlContentBytes({ ...renderPart(body), ...routing })
-      : measure;
+  const measure = threaded
+    ? (body: string): number => matrixHtmlContentBytes({ ...render(body), ...routing })
+    : utf8ByteLength;
+  const measurePart = threaded
+    ? (body: string): number => matrixHtmlContentBytes({ ...renderPart(body), ...routing })
+    : utf8ByteLength;
   const bodies = splitMatrixResponseText(normalized.text, request.maxMatrixMessageBytes, measure, measurePart);
   const partCount = bodies.length;
 
@@ -511,11 +501,9 @@ function renderFromRequest(request: RenderMatrixResponseRequest): RenderedMatrix
         ...(routing.threadRootEventId === undefined ? {} : { threadRootEventId: routing.threadRootEventId }),
       }),
       content: matrixTextContent(body, routing),
-      ...(normalized.plainText
-        ? { plainText: true }
-        : threaded
-          ? { formattedBody: (partCount > 1 ? renderPart(body) : render(body)).formattedBody as MatrixSafeHtml }
-          : {}),
+      ...(threaded
+        ? { formattedBody: (partCount > 1 ? renderPart(body) : render(body)).formattedBody as MatrixSafeHtml }
+        : {}),
     };
   });
 }

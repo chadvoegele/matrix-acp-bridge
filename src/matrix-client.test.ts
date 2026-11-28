@@ -2601,28 +2601,6 @@ void test("thread encryption failures never retry as plaintext for text or edits
   }
 });
 
-void test("sends ACP prompt error text without formatting in rooms and threads", async () => {
-  const fake = readyClient();
-  const adapter = adapterFor(fake);
-  await adapter.start();
-  const message = "  Provider error: **retry** <later>.\n";
-  for (const routing of [{}, { threadRootEventId: "$root", threadInReplyToEventId: "$reply" }]) {
-    const [part] = renderMatrixResponse({
-      roomId: ROOM_ID,
-      inboundEventId: "$input",
-      ...routing,
-      outcome: { kind: "method_error", operation: "session_prompt", fatal: false, message },
-      maxOutputBytes: 4096,
-      maxMatrixMessageBytes: 512,
-    });
-    assert.ok(part);
-    await adapter.sendMessage(part);
-    assert.deepEqual(fake.sent.at(-1)?.content, part.content);
-    assert.equal(fake.sent.at(-1)?.content.body, message);
-  }
-  await adapter.stop();
-});
-
 void test("malformed output routing and unconfigured thread rooms never reach the SDK", async () => {
   const fake = readyClient();
   const adapter = adapterFor(fake);
