@@ -98,9 +98,6 @@ max_catchup_age_seconds = 900
 max_catchup_events_per_room = 4
 ```
 
-Use exact, case-sensitive IDs in `allowed_rooms`. Both `!localpart:server`
-(room versions 1–11) and serverless IDs (room version 12) are supported.
-
 ## Encryption Setup
 
 Stop the daemon and then run:
