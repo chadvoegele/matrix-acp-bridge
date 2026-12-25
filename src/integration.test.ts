@@ -1258,16 +1258,20 @@ void test("integration reconnects Matrix, retries transient sends with one trans
   }
 });
 
-void test("M2 scenario 1: the first run establishes a completed-ID baseline and restarts without replay", async () => {
+void test("M2 scenario 1: mixed v11/v12 initial sync establishes a baseline and restarts without replay", async () => {
   const stateDir = await mkdtemp(join(tmpdir(), "matrix-acp-m2-composition-"));
-  const config: BridgeConfig = { ...CONFIG, stateDir };
+  const config: BridgeConfig = { ...CONFIG, stateDir, matrix: { ...MATRIX_CONFIG, allowedRooms: [ROOM_ONE] } };
+  const v12Room = "!2ZOBxgupcUypfZC6MLUmDZdMko4xAuyw74cklrO0HL0";
+  const v12History = sdkEvent({ roomId: v12Room, eventId: "$initial-v12", body: "v12 history must stay suppressed" });
   let first: IntegrationRig | undefined;
   let firstRun: Promise<DaemonExitCode> | undefined;
   let second: IntegrationRig | undefined;
   let secondRun: Promise<DaemonExitCode> | undefined;
   try {
     first = createRig(config, { advertiseLoadSession: true });
+    first.matrixSdk.rooms.set(v12Room, room(v12Room));
     first.matrixSdk.startClientAction = () => {
+      first!.matrixSdk.emitInbound(v12History);
       first!.matrixSdk.emitInbound(
         sdkEvent({
           eventId: "$initial-m2:example.org",
@@ -1303,20 +1307,24 @@ void test("M2 scenario 1: the first run establishes a completed-ID baseline and 
     assert.equal(beforeStop.initialized, true);
     assert.deepEqual(beforeStop.completedEventIds, {
       [ROOM_ONE]: ["$initial-m2:example.org", "$live-m2:example.org"],
+      [v12Room]: ["$initial-v12"],
     });
     await stopRig(first, firstRun);
     firstRun = undefined;
 
     const saved = JSON.parse(await readFile(join(stateDir, "bridge-state.json"), "utf8")) as Record<string, unknown>;
     assert.equal(saved.initialized, true);
-    assert.deepEqual(saved.completedEventIds, {
-      [ROOM_ONE]: ["$initial-m2:example.org", "$live-m2:example.org"],
-    });
+    assert.deepEqual(saved.completedEventIds, beforeStop.completedEventIds);
     assert.equal(Object.hasOwn(saved, "cursor"), false);
     assert.deepEqual(saved.sessions, { [ROOM_ONE]: "session-1" });
 
-    second = createRig(config, { advertiseLoadSession: true });
+    second = createRig(
+      { ...config, matrix: { ...config.matrix, allowedRooms: [ROOM_ONE, v12Room] } },
+      { advertiseLoadSession: true },
+    );
+    second.matrixSdk.rooms.set(v12Room, room(v12Room));
     second.matrixSdk.startClientAction = () => {
+      second!.matrixSdk.emitInbound(v12History);
       second!.matrixSdk.emitInbound(
         sdkEvent({
           eventId: "$offline-m2:example.org",
