@@ -98,6 +98,14 @@ max_catchup_age_seconds = 900
 max_catchup_events_per_room = 4
 ```
 
+## Room discovery
+
+Use a dedicated Matrix account per bridge configuration. On daemon startup the bridge checks joined room state. In each allowed room it publishes `me.voegele.acp.bridge` under its own Matrix user ID, for example `{"version":1,"response_mode":"thread"}`. This state is public to room members even in encrypted rooms. It contains no conversation data. Discovery never grants permission to prompt the agent.
+
+Restart after changing `matrix.response_mode` or `matrix.allowed_rooms`. The bridge replaces changed modes, skips matching state and withdraws its own advertisements in removed rooms with `{}`. Stopping the daemon alone leaves discovery intact. To decommission the account, set `advertise = false` under `[matrix]`, restart while still joined, verify empty state or `bridge-withdrawn` for each previous advertisement, then stop and leave. Chat in allowed rooms remains enabled during withdrawal.
+
+If `bridge-discovery-denied` appears, check the logged room and required power. The event threshold overrides `state_default` (normally 50). If needed, a room administrator can merge `"me.voegele.acp.bridge": 0` into the existing `events` map in `m.room.power_levels`, preserving all other fields and thresholds. This permits **all members at level 0 or higher** to send this event type. The bridge never changes permissions. It retries pending writes on power changes or restart. Ordinary chat continues without discovery.
+
 ## Encryption Setup
 
 Stop the daemon and then run:

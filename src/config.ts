@@ -27,6 +27,7 @@ export interface MatrixConfig {
   readonly allowedSenders: readonly MatrixUserId[];
   readonly encryption: EncryptionMode;
   readonly responseMode: ResponseMode;
+  readonly advertise?: boolean;
   readonly defaultMessageDelivery: MessageDelivery;
   readonly agentTextFlushBytes: number;
   readonly agentTextQuietMs: number;
@@ -109,6 +110,7 @@ const TABLE_KEYS: Readonly<Record<TomlTable, ReadonlySet<string>>> = {
     "allowed_senders",
     "encryption",
     "response_mode",
+    "advertise",
     "default_message_delivery",
     "agent_text_flush_bytes",
     "agent_text_quiet_ms",
@@ -219,6 +221,7 @@ export function parseConfigText(source: string): BridgeConfig {
     allowedSenders: requiredStringArray(entries, "matrix", "allowed_senders"),
     encryption: requiredEncryption(entries),
     responseMode: optionalResponseMode(entries),
+    advertise: optionalAdvertise(entries),
     defaultMessageDelivery: optionalDefaultMessageDelivery(entries),
     agentTextFlushBytes: parseFlushSetting(entries, "agent_text_flush_bytes", 2048, 256, 16_384),
     agentTextQuietMs: parseFlushSetting(entries, "agent_text_quiet_ms", 750, 100, 5000),
@@ -443,6 +446,9 @@ function validateShape(stateDir: string, matrix: MatrixConfig, acp: AcpConfig, l
   requireMatrixIdList(matrix.allowedSenders, "matrix.allowed_senders", "@");
   if (matrix.encryption !== "disabled" && matrix.encryption !== "required") {
     throw new ConfigurationError('matrix.encryption must be either "disabled" or "required"');
+  }
+  if (matrix.advertise !== undefined && typeof matrix.advertise !== "boolean") {
+    throw new ConfigurationError("matrix.advertise must be a boolean");
   }
   if (matrix.responseMode !== "room" && matrix.responseMode !== "thread") {
     throw new ConfigurationError('matrix.response_mode must be either "room" or "thread"');
@@ -674,6 +680,14 @@ function requiredEncryption(entries: ReadonlyMap<string, TomlValue>): Encryption
   }
   if (value !== "disabled" && value !== "required") {
     throw new ConfigurationError('matrix.encryption must be either "disabled" or "required"');
+  }
+  return value;
+}
+
+function optionalAdvertise(entries: ReadonlyMap<string, TomlValue>): boolean {
+  const value = entries.get(entryName("matrix", "advertise")) ?? true;
+  if (typeof value !== "boolean") {
+    throw new ConfigurationError("matrix.advertise must be a boolean");
   }
   return value;
 }

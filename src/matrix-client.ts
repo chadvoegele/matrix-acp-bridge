@@ -5,6 +5,7 @@ import { EventStatus } from "matrix-js-sdk/lib/models/event-status.js";
 import { classifyCryptoFailure, SAS_VERIFICATION_METHOD } from "./crypto-runtime.js";
 import { systemClock } from "./clock.js";
 import type { Clock } from "./clock.js";
+import { BridgeDiscovery, powerLevels, type DiscoveryState } from "./bridge-discovery.js";
 import { RateLimitedDiagnosticSink } from "./diagnostics.js";
 import { isValidMatrixEventId } from "./matrix-validation.js";
 import {
@@ -297,6 +298,7 @@ export interface MatrixSdkEventLike {
 }
 
 export interface MatrixSdkRoomLike {
+  readonly currentState?: DiscoveryState;
   readonly roomId?: string;
   getMyMembership(): string | undefined;
   hasEncryptionStateEvent(): boolean;
@@ -328,6 +330,8 @@ export interface MatrixSdkClientLike {
       }
     | undefined;
   getRoom(roomId: string): MatrixSdkRoomLike | null | undefined;
+  getRooms?(): readonly MatrixSdkRoomLike[];
+  sendStateEvent?(roomId: string, type: string, content: Record<string, unknown>, stateKey: string): Promise<unknown>;
   getJoinedRooms?(): Promise<{ readonly joined_rooms: readonly string[] }>;
   roomState?(roomId: string): Promise<
     readonly {
@@ -1108,6 +1112,14 @@ function defaultClientFactory(options: MatrixClientCreateOptions): MatrixSdkClie
     getRoom(roomId) {
       return client?.getRoom(roomId);
     },
+    getRooms() {
+      return client?.getRooms?.() ?? [];
+    },
+    async sendStateEvent(roomId, type, content, stateKey) {
+      const loaded = await load();
+      if (!loaded.sendStateEvent) throw new Error("Matrix state publication unavailable");
+      return loaded.sendStateEvent(roomId, type, content, stateKey);
+    },
     getJoinedRooms() {
       return load().then((loaded) => loaded.getJoinedRooms?.() ?? { joined_rooms: [] });
     },
@@ -1211,6 +1223,8 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
   #lifecycle: Lifecycle = "idle";
 
   #intakeStopped = false;
+
+  #discovery?: BridgeDiscovery;
 
   #intakeEnabled = true;
 
@@ -1645,6 +1659,10 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       this.#resolvePrepared = undefined;
       this.#rejectPrepared = undefined;
       this.#lifecycle = "ready";
+      if (this.#intakeEnabled && !this.#intakeStopped && !this.#fatalEmitted) {
+        this.#discovery = new BridgeDiscovery(this.#client, this.#config, this.#emitDiagnostic.bind(this));
+        this.#discovery.start();
+      }
       if (this.#pendingBatchReady) {
         void this.#emitPendingBatch().catch(() => {});
       }
@@ -2451,9 +2469,14 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
     } catch {
       return;
     }
-    if (typeof roomId !== "string" || !this.#configuredRooms.has(roomId)) {
-      return;
+    if (typeof roomId !== "string") return;
+    if (type === powerLevels && this.#discovery) {
+      // The SDK updates member power levels after emitting RoomState.events.
+      queueMicrotask(() => {
+        if (!this.#intakeStopped) this.#discovery?.reconcile(roomId);
+      });
     }
+    if (!this.#configuredRooms.has(roomId)) return;
     if (type === SDK_EVENT_TYPES.roomEncryption) {
       if (this.#config.encryption === "disabled") {
         this.#emitFatal({

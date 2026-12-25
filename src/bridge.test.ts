@@ -2690,6 +2690,23 @@ async function withThreadState(
   }
 }
 
+void test("a permitted thread root does not authorize follow-ups from another sender or room", async () => {
+  const acp = new FakeAcp();
+  acp.promptImpl = async () => methodError();
+  const matrix = new FakeMatrix();
+  const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix });
+  await bridge.handleTimelineEvent(event("$root"));
+  await bridge.handleTimelineEvent({ ...threadEvent("$denied", "$root"), sender: "@mallory:example.org" });
+  await bridge.handleTimelineEvent(threadEvent("$elsewhere", "$root", "follow-up", "!other-denied:example.org"));
+  await bridge.handleTimelineEvent(threadEvent("$allowed", "$root"));
+  assert.deepEqual(
+    acp.promptCalls.map(({ sessionId }) => sessionId),
+    ["session-1", "session-1"],
+  );
+  assert.equal(matrix.receipts.length, 2);
+  await bridge.stop();
+});
+
 void test("thread mode gives top-level messages independent sessions and follows the root rather than fallback", async () => {
   const acp = new FakeAcp();
   acp.promptImpl = async () => methodError();
