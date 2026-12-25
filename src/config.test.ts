@@ -159,6 +159,42 @@ void test("accepts both encryption modes and rejects invalid identifiers or mode
   }
 });
 
+void test("accepts both room ID formats without relaxing user ID validation", () => {
+  const valid = validConfigText("/tmp/matrix-acp-config-state");
+  const legacyRoom = "!room:example.test";
+  const v12Room = "!Rqnc-F-dvnEYJTyHq_iKxU2bZ1CI92-kuZq3a5lr5Zg";
+  const withRooms = (rooms: readonly string[]) =>
+    valid.replace(`allowed_rooms = ${JSON.stringify([legacyRoom])}`, `allowed_rooms = ${JSON.stringify(rooms)}`);
+
+  assert.deepEqual(parseConfigText(withRooms([legacyRoom, v12Room])).matrix.allowedRooms, [legacyRoom, v12Room]);
+  for (const invalid of [
+    "!",
+    "!room",
+    "!room:",
+    "!:example.test",
+    `${v12Room}=`,
+    `${v12Room}\n`,
+    v12Room.slice(0, -1),
+    `${v12Room.slice(0, -1)}h`, // nonzero base64 pad bits
+    v12Room.replace("-", "+"),
+    v12Room.replace("_", "/"),
+  ]) {
+    assert.throws(
+      () => parseConfigText(withRooms([invalid])),
+      /matrix\.allowed_rooms must be an exact Matrix room ID/u,
+    );
+  }
+  const serverlessUser = `@${v12Room.slice(1)}`;
+  assert.throws(
+    () => parseConfigText(valid.replace("@bridge:example.test", serverlessUser)),
+    /matrix\.user_id must be an exact Matrix user ID/u,
+  );
+  assert.throws(
+    () => parseConfigText(valid.replace("@alice:example.test", serverlessUser)),
+    /matrix\.allowed_senders must be an exact Matrix user ID/u,
+  );
+});
+
 void test("rejects TOML dates where the configuration schema requires scalar values", async () => {
   const valid = validConfigText("/tmp/matrix-acp-config-state");
   const invalidSources = [

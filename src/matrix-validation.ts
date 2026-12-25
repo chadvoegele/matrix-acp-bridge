@@ -24,8 +24,15 @@ export function isSafeHomeserver(value: string): boolean {
 }
 
 export function isMatrixId(value: string, prefix: "@" | "!"): boolean {
+  if (value[0] !== prefix) {
+    return false;
+  }
   const separator = value.indexOf(":", 1);
-  if (value.length === 0 || value[0] !== prefix || separator <= 1) {
+  if (separator === -1) {
+    // v12 uses the create event's SHA-256 reference hash in unpadded base64url.
+    return prefix === "!" && /^![A-Za-z0-9_-]{42}[AEIMQUYcgkosw048]$/u.test(value);
+  }
+  if (separator === 1) {
     return false;
   }
   const localpart = value.slice(1, separator);

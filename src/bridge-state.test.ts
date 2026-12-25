@@ -469,6 +469,30 @@ void test("schema 13 reads mapped/sessionless threads and reconstructs kind with
   });
 });
 
+void test("v11 and v12 room IDs round-trip as exact ledger and conversation keys", async () => {
+  await withStateDir(async (stateDir) => {
+    const v12Room = "!Rqnc-F-dvnEYJTyHq_iKxU2bZ1CI92-kuZq3a5lr5Zg";
+    const v12Thread = { ...THREAD_ONE, roomId: v12Room };
+    const v11Record = { ...THREAD_ONE, sessionId: "v11-session" };
+    const v12Record = { ...v12Thread, sessionId: "v12-session" };
+    const store = await openStore(stateDir);
+    await store.establishInitialBaseline([
+      { roomId: ROOM_ONE, eventIds: [EVENT_ONE] },
+      { roomId: v12Room, eventIds: [EVENT_TWO] },
+    ]);
+    await store.setConversationRecord(v11Record);
+    await store.setConversationRecord(v12Record);
+    await store.setSessionMapping(v12Room, "v12-room-session");
+
+    const reopened = await openStore(stateDir);
+    assert.deepEqual(reopened.getSnapshot().completedEventIds, { [ROOM_ONE]: [EVENT_ONE], [v12Room]: [EVENT_TWO] });
+    assert.deepEqual(reopened.getConversationRecord(THREAD_ONE), v11Record);
+    assert.deepEqual(reopened.getConversationRecord(v12Thread), v12Record);
+    assert.equal(reopened.getSessionMapping(v12Room), "v12-room-session");
+    assert.equal(reopened.getConversationRecord({ ...v12Thread, roomId: v12Room.toLowerCase() }), undefined);
+  });
+});
+
 void test("thread records isolate modes, roots and rooms, persist sessionless admission, and survive reset/restart", async () => {
   await withStateDir(async (stateDir) => {
     let store = await openStore(stateDir);
