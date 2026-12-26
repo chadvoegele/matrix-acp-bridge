@@ -1,3 +1,4 @@
+import type { ActivitySnapshot } from "./activity-snapshot.js";
 import type { SessionSnapshot } from "./session-snapshot.js";
 import { MATRIX_HTML_FORMAT } from "./matrix-markdown.js";
 import type { ThreadRoutingMetadata } from "./conversation-identity.js";
@@ -23,6 +24,7 @@ export interface MatrixTextMessageContent {
 }
 
 export interface MatrixHtmlBody {
+  readonly activity?: ActivitySnapshot;
   readonly body: string;
   readonly formattedBody: string;
 }
@@ -62,6 +64,7 @@ export function matrixHtmlContent(
     ...matrixTextContent(message.body, message),
     format: MATRIX_HTML_FORMAT,
     formatted_body: message.formattedBody,
+    ...(message.threadRootEventId && message.activity ? { "me.voegele.acp.activity": message.activity } : {}),
     ...(message.threadRootEventId && message.snapshot ? { "me.voegele.acp.session": message.snapshot } : {}),
   } as const;
   return targetEventId === undefined

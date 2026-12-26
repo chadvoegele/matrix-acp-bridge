@@ -47,7 +47,7 @@ export type MatrixEventId = string;
 
 export type MatrixDeviceId = string;
 
-export interface MatrixHtmlMessage extends MatrixOutputRouting {
+export interface MatrixHtmlMessage extends MatrixOutputRouting, MatrixHtmlBody {
   readonly roomId: MatrixRoomId;
   readonly transactionId: string;
   readonly body: string;

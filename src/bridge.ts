@@ -1304,6 +1304,7 @@ export class BridgeCoordinator {
               roomId: conversation.identity.roomId,
               transactionId: `matrix-acp-${kind}-${generation}-${revision++}`,
               ...(rendered.snapshot ? { snapshot: rendered.snapshot } : {}),
+              ...(rendered.activity ? { activity: rendered.activity } : {}),
               body: rendered.body,
               formattedBody: rendered.formattedBody as MatrixSafeHtml,
               ...(rendered.targetEventId === undefined ? {} : { targetEventId: rendered.targetEventId }),

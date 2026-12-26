@@ -54,9 +54,10 @@ export class ToolCollector {
         return;
       }
       const id = event.toolCallId === undefined ? `anonymous:${this.#sequence++}` : `identified:${event.toolCallId}`;
+      const toolCallId = event.toolCallId?.trim() ? event.toolCallId : crypto.randomUUID();
       const scheduler = new PublicationScheduler(
         this.#options.settings,
-        () => this.#options.sink.flush(id, { ...event }),
+        () => this.#options.sink.flush(id, { ...event, toolCallId }),
         this.#options.clock,
       );
       state = { id, scheduler };

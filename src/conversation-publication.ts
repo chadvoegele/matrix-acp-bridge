@@ -291,7 +291,11 @@ export class ConversationPublication {
       const rendered = parts[index] ?? { body: "", formattedBody: matrixHtml`<p></p>` };
       const previous = state.parts[index];
       if (previous === undefined && rendered.body.length === 0) continue;
-      if (previous?.rendered.body === rendered.body && previous.rendered.formattedBody === rendered.formattedBody)
+      if (
+        previous?.rendered.body === rendered.body &&
+        previous.rendered.formattedBody === rendered.formattedBody &&
+        JSON.stringify(previous.rendered.activity) === JSON.stringify(rendered.activity)
+      )
         continue;
       if (matrixHtmlContentBytes({ ...rendered, ...routing }, previous?.eventId) > this.#options.maxMatrixMessageBytes)
         throw new RangeError("output exceeds Matrix event size");

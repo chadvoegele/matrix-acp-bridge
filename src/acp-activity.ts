@@ -24,6 +24,11 @@ export interface AcpToolActivity {
   toolKind?: string;
   status: string;
   path?: string;
+  locations?: AcpToolCallUpdate["locations"];
+  locationsCut?: boolean;
+  titleCut?: boolean;
+  unsupportedContent?: boolean;
+  terminalReference?: boolean;
   isWrite: boolean;
   mcpOperation?: string;
   script?: BoundedText;
@@ -66,12 +71,15 @@ function inputPath(value: AcpToolCallUpdate["rawInput"]): string | undefined {
   return undefined;
 }
 
-function boundedContent(content: readonly AcpToolContent[]): {
+export function boundedContent(
+  content: readonly AcpToolContent[],
+  limit = ACTIVITY_RESULT_DETAIL_BYTES,
+): {
   content: AcpToolContent[];
   cut: boolean;
 } {
   const result: AcpToolContent[] = [];
-  let left = ACTIVITY_RESULT_DETAIL_BYTES;
+  let left = limit;
   let cut = false;
   for (const item of content) {
     if (item.type === "terminal") continue;
@@ -86,9 +94,11 @@ function boundedContent(content: readonly AcpToolContent[]): {
       const next = typeof item.newText === "string" ? takeBytes(cleanActivityText(item.newText), left) : undefined;
       if (next) left -= Buffer.byteLength(next.text, "utf8");
       const oldField = item.oldText === null ? { oldText: null } : {};
+      const path = takeBytes(cleanActivityText(item.path), 1024);
+      cut ||= path.cut;
       result.push({
         type: "diff",
-        path: takeBytes(cleanActivityText(item.path), 1024).text,
+        path: path.text,
         ...oldField,
         ...(old ? { oldText: old.text } : {}),
         ...(next ? { newText: next.text } : {}),
@@ -170,8 +180,11 @@ export class AcpToolModel {
       this.events.push(event);
       if (update.toolCallId) this.#tools.set(update.toolCallId, event);
     }
-    if (update.title !== undefined)
-      event.title = takeBytes(cleanActivityText(update.title), ACTIVITY_TITLE_DETAIL_BYTES + 16).text;
+    if (update.title !== undefined) {
+      const title = takeBytes(cleanActivityText(update.title), ACTIVITY_TITLE_DETAIL_BYTES);
+      event.title = title.text;
+      event.titleCut = title.cut;
+    }
     if (update.toolKind !== undefined) event.toolKind = update.toolKind;
     if (update.status !== undefined) event.status = update.status;
     if (update.rawInput !== undefined) {
@@ -192,14 +205,20 @@ export class AcpToolModel {
         if (script !== undefined) event.script = takeBytes(cleanActivityText(script), ACTIVITY_RESULT_DETAIL_BYTES);
       }
     }
-    if (update.locations?.[0]?.path && !event.path)
-      event.path = takeBytes(cleanActivityText(update.locations[0].path), 1024).text;
+    if (update.locations !== undefined) {
+      event.locationsCut = false;
+      event.locations = update.locations.map(({ path, line }) => {
+        const bounded = takeBytes(cleanActivityText(path), 1024);
+        event.locationsCut ||= bounded.cut;
+        return { path: bounded.text, ...(line === undefined ? {} : { line }) };
+      });
+    }
     if (update.content !== undefined) {
       const bounded = boundedContent(update.content);
-      if (bounded.content.length > 0) {
-        event.content = bounded.content;
-        event.contentCut = bounded.cut || update.contentCut === true;
-      }
+      event.unsupportedContent = update.unsupportedContent === true;
+      event.terminalReference = update.content.some((item) => item.type === "terminal");
+      event.content = bounded.content;
+      event.contentCut = bounded.cut || update.contentCut === true;
     }
     if (update.rawOutput !== undefined) event.rawFallback = rawFallback(update.rawOutput);
     event.contentCut ||= update.activityCut === true;
