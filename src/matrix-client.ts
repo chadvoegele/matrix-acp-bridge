@@ -5,6 +5,7 @@ import { EventStatus } from "matrix-js-sdk/lib/models/event-status.js";
 import { classifyCryptoFailure, SAS_VERIFICATION_METHOD } from "./crypto-runtime.js";
 import { systemClock } from "./clock.js";
 import type { Clock } from "./clock.js";
+import { BridgeDiscovery, powerLevels, type RoomStateEvent } from "./bridge-discovery.js";
 import { RateLimitedDiagnosticSink } from "./diagnostics.js";
 import { isValidMatrixEventId } from "./matrix-validation.js";
 import {
@@ -46,7 +47,7 @@ export type MatrixEventId = string;
 
 export type MatrixDeviceId = string;
 
-export interface MatrixHtmlMessage extends MatrixOutputRouting {
+export interface MatrixHtmlMessage extends MatrixOutputRouting, MatrixHtmlBody {
   readonly roomId: MatrixRoomId;
   readonly transactionId: string;
   readonly body: string;
@@ -297,6 +298,7 @@ export interface MatrixSdkEventLike {
 }
 
 export interface MatrixSdkRoomLike {
+  readonly currentState?: { getStateEvents(type: string, key: string): unknown };
   readonly roomId?: string;
   getMyMembership(): string | undefined;
   hasEncryptionStateEvent(): boolean;
@@ -328,14 +330,10 @@ export interface MatrixSdkClientLike {
       }
     | undefined;
   getRoom(roomId: string): MatrixSdkRoomLike | null | undefined;
+  getRooms?(): readonly MatrixSdkRoomLike[];
+  sendStateEvent?(roomId: string, type: string, content: Record<string, unknown>, stateKey: string): Promise<unknown>;
   getJoinedRooms?(): Promise<{ readonly joined_rooms: readonly string[] }>;
-  roomState?(roomId: string): Promise<
-    readonly {
-      readonly type?: string;
-      readonly content?: unknown;
-      readonly state_key?: string;
-    }[]
-  >;
+  roomState?(roomId: string): Promise<readonly RoomStateEvent[]>;
   sendTyping?(roomId: string, isTyping: boolean, timeoutMs: number): Promise<unknown>;
   sendReadReceipt?(event: unknown, receiptType?: string, unthreaded?: boolean): Promise<unknown>;
   sendReadReceiptById?(roomId: string, eventId: string): Promise<unknown>;
@@ -1108,6 +1106,14 @@ function defaultClientFactory(options: MatrixClientCreateOptions): MatrixSdkClie
     getRoom(roomId) {
       return client?.getRoom(roomId);
     },
+    getRooms() {
+      return client?.getRooms?.() ?? [];
+    },
+    async sendStateEvent(roomId, type, content, stateKey) {
+      const loaded = await load();
+      if (!loaded.sendStateEvent) throw new Error("Matrix state publication unavailable");
+      return loaded.sendStateEvent(roomId, type, content, stateKey);
+    },
     getJoinedRooms() {
       return load().then((loaded) => loaded.getJoinedRooms?.() ?? { joined_rooms: [] });
     },
@@ -1211,6 +1217,8 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
   #lifecycle: Lifecycle = "idle";
 
   #intakeStopped = false;
+
+  #discovery?: BridgeDiscovery;
 
   #intakeEnabled = true;
 
@@ -1633,7 +1641,8 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       if (this.#intakeStopped || this.#fatalEmitted) {
         throw new MatrixAdapterError("start", "Matrix intake stopped during startup", permanentFailure());
       }
-      await this.validateConfiguredRooms();
+      const roomStates = new Map<string, readonly RoomStateEvent[]>();
+      await this.#validateConfiguredRooms(roomStates);
       if (!this.#pendingBatchReady) {
         throw new MatrixAdapterError(
           "start",
@@ -1645,6 +1654,10 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       this.#resolvePrepared = undefined;
       this.#rejectPrepared = undefined;
       this.#lifecycle = "ready";
+      if (this.#intakeEnabled && !this.#intakeStopped && !this.#fatalEmitted) {
+        this.#discovery = new BridgeDiscovery(this.#client, this.#config, this.#emitDiagnostic.bind(this));
+        this.#discovery.start(roomStates);
+      }
       if (this.#pendingBatchReady) {
         void this.#emitPendingBatch().catch(() => {});
       }
@@ -2451,9 +2464,9 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
     } catch {
       return;
     }
-    if (typeof roomId !== "string" || !this.#configuredRooms.has(roomId)) {
-      return;
-    }
+    if (typeof roomId !== "string") return;
+    if (type === powerLevels) this.#discovery?.retry(roomId);
+    if (!this.#configuredRooms.has(roomId)) return;
     if (type === SDK_EVENT_TYPES.roomEncryption) {
       if (this.#config.encryption === "disabled") {
         this.#emitFatal({
@@ -2512,7 +2525,9 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
     }
   }
 
-  async #validateConfiguredRooms(): Promise<MatrixConfiguredRoomValidation> {
+  async #validateConfiguredRooms(
+    roomStates?: Map<string, readonly RoomStateEvent[]>,
+  ): Promise<MatrixConfiguredRoomValidation> {
     this.#validatedRooms.clear();
     let joinedRooms: ReadonlySet<string> | undefined;
     if (this.#client.getJoinedRooms !== undefined) {
@@ -2558,6 +2573,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       if (this.#client.roomState !== undefined) {
         try {
           const state = await this.#client.roomState(roomId);
+          roomStates?.set(roomId, state);
           encrypted = encrypted || state.some((event) => event.type === SDK_EVENT_TYPES.roomEncryption);
         } catch (error) {
           throw this.#operationError("start", error, "Matrix room validation failed");

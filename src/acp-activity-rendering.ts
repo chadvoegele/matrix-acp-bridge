@@ -2,6 +2,7 @@ import type { AcpActivity, AcpToolActivity } from "./acp-activity.js";
 import { ACTIVITY_RESULT_DETAIL_BYTES, ACTIVITY_TITLE_DETAIL_BYTES, cleanActivityText } from "./acp-activity.js";
 import { OUTPUT_TRUNCATION_MARKER } from "./response-rendering.js";
 import { takeBytes } from "./bounded-text.js";
+import { activitySnapshot, limitToolDetail, type ActivitySnapshot } from "./activity-snapshot.js";
 import type { ActivityCard } from "./activity-card-collector.js";
 import { renderMatrixText } from "./matrix-text-rendering.js";
 import { escapeHtml } from "./html.js";
@@ -11,6 +12,7 @@ export const ACTIVITY_RESULT_PREVIEW_BYTES = 256;
 export const ACTIVITY_TITLE_PREVIEW_BYTES = 160;
 
 export interface RenderedAcpActivity {
+  readonly activity?: ActivitySnapshot;
   readonly body: string;
   readonly formattedBody: string;
 }
@@ -95,7 +97,7 @@ function toolName(tool: AcpToolActivity): string {
 
 function toolTitle(tool: AcpToolActivity): string {
   const name = toolName(tool);
-  const path = tool.path ?? tool.content?.find((item) => item.type === "diff")?.path;
+  const path = tool.locations?.[0]?.path ?? tool.path ?? tool.content?.find((item) => item.type === "diff")?.path;
   if (name === "MCP") {
     const server = /^mcp__([\w-]+)$/iu.exec(tool.title ?? "")?.[1];
     if (server && tool.mcpOperation) return `MCP(${server}/${tool.mcpOperation})`;
@@ -255,7 +257,13 @@ export function renderAcpActivity(event: AcpActivity, maxHtmlBytes = 32_768): Re
     command,
     Math.min(ACTIVITY_TITLE_DETAIL_BYTES, Math.max(128, Math.floor(maxHtmlBytes / 3))),
   );
-  const titleCut = titleDetail.cut || (isScript && event.script!.cut);
+  const titleCut =
+    titleDetail.cut ||
+    event.titleCut ||
+    event.locationsCut ||
+    (isScript && event.script!.cut) ||
+    (event.contentCut && !event.content?.length) ||
+    (event.terminalBytes > ACTIVITY_RESULT_DETAIL_BYTES && event.content?.length);
   const palette = statusPalette(event.status);
   const titleSummary = `${title}${titleCut ? " (truncated)" : ""}`;
   const titleHtml =
@@ -311,15 +319,29 @@ export function renderActivityCard(
   maxMessageBytes: number,
   measure: (rendered: RenderedAcpActivity) => number,
 ): RenderedAcpActivity {
-  const wrapperStart = card.collapsed ? `<details><summary>Past agent events (${card.events.length})</summary>` : "";
-  const wrapperEnd = card.collapsed ? "</details>" : "";
-  let budget = Math.max(64, Math.floor(maxMessageBytes / card.events.length));
+  const wrapperStart = `<details><summary>Past agent events (${card.events.length})</summary>`;
+  const initialBudget = Math.max(64, Math.floor(maxMessageBytes / card.events.length));
+  let budget = initialBudget;
+  const initialActivity = activitySnapshot(card.events);
+  let structured = initialActivity !== undefined;
   for (;;) {
-    const entries = card.events.map((event) => renderAcpActivity(event, budget));
+    const events =
+      structured && budget < initialBudget
+        ? card.events.map((event) => (event.type === "tool" ? limitToolDetail(event, budget) : event))
+        : card.events;
+    const activity = events === card.events ? (structured ? initialActivity : undefined) : activitySnapshot(events);
+    const entries = events.map((event) => renderAcpActivity(event, budget));
     const body = entries.map((entry) => entry.body).join("\n");
-    const formattedBody = `${wrapperStart}${entries.map((entry) => entry.formattedBody).join("\n")}${wrapperEnd}`;
-    const rendered = { body, formattedBody };
-    if (measure(rendered) <= maxMessageBytes) return rendered;
+    const html = entries.map((entry) => entry.formattedBody).join("\n");
+    const folded = `${wrapperStart}${html}</details>`;
+    const rendered = { body, formattedBody: card.collapsed ? folded : html, ...(activity ? { activity } : {}) };
+    // Folding changes only presentation, never the retained snapshot.
+    if (measure(activity ? { ...rendered, formattedBody: folded } : rendered) <= maxMessageBytes) return rendered;
+    if (budget <= 16 && structured) {
+      structured = false;
+      budget = initialBudget;
+      continue;
+    }
     if (budget <= 16) throw new RangeError("activity card exceeds Matrix event size");
     budget = Math.max(16, Math.floor(budget * 0.7));
   }

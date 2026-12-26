@@ -1,3 +1,5 @@
+import type { ActivitySnapshot } from "./activity-snapshot.js";
+import type { SessionSnapshot } from "./session-snapshot.js";
 import { MATRIX_HTML_FORMAT } from "./matrix-markdown.js";
 import type { ThreadRoutingMetadata } from "./conversation-identity.js";
 import { isValidMatrixEventId } from "./matrix-validation.js";
@@ -5,6 +7,7 @@ import { isValidMatrixEventId } from "./matrix-validation.js";
 export interface MatrixOutputRouting extends ThreadRoutingMetadata {
   /** The thread reply target for m.in_reply_to.event_id; defaults to the root when unavailable. */
   readonly threadInReplyToEventId?: string;
+  readonly snapshot?: SessionSnapshot;
 }
 
 export interface MatrixThreadRelation {
@@ -21,6 +24,7 @@ export interface MatrixTextMessageContent {
 }
 
 export interface MatrixHtmlBody {
+  readonly activity?: ActivitySnapshot;
   readonly body: string;
   readonly formattedBody: string;
 }
@@ -60,6 +64,8 @@ export function matrixHtmlContent(
     ...matrixTextContent(message.body, message),
     format: MATRIX_HTML_FORMAT,
     formatted_body: message.formattedBody,
+    ...(message.threadRootEventId && message.activity ? { "me.voegele.acp.activity": message.activity } : {}),
+    ...(message.threadRootEventId && message.snapshot ? { "me.voegele.acp.session": message.snapshot } : {}),
   } as const;
   return targetEventId === undefined
     ? newContent
@@ -75,6 +81,22 @@ export function matrixHtmlContent(
 
 export function matrixHtmlContentBytes(message: MatrixHtmlBody & MatrixOutputRouting, targetEventId?: string): number {
   return Buffer.byteLength(JSON.stringify(matrixHtmlContent(message, targetEventId)), "utf8");
+}
+
+const maximumSnapshot: SessionSnapshot = {
+  version: 1,
+  revision: Number.MAX_SAFE_INTEGER,
+  status: "rejected",
+  title: "\u0000".repeat(80),
+  summary: "\u0000".repeat(180),
+};
+
+export function reservedSessionBytes(routing: MatrixOutputRouting, limit: number): number {
+  if (!routing.threadRootEventId) return 0;
+  const empty = { ...routing, body: "", formattedBody: "" };
+  const base = matrixHtmlEditContentBytes(empty);
+  const worst = matrixHtmlEditContentBytes({ ...empty, snapshot: maximumSnapshot }) - base;
+  return Math.min(worst, Math.max(0, Math.floor((limit - base) / 3)));
 }
 
 /** Reserve the edit envelope before its target event ID is known. */

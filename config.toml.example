@@ -7,6 +7,7 @@ device_id = "MABRIDGE01"
 access_token_file = "/var/lib/matrix-acp-bridge/matrix-access-token"
 allowed_rooms = ["!private-room:matrix.example.org"]
 allowed_senders = ["@operator:matrix.example.org"]
+advertise = true          # false withdraws discovery on restart; chat stays enabled
 response_mode = "room"    # or "thread"; defaults to room
 default_message_delivery = "prompt" # or "steer"; defaults to prompt
 # Shared message/thought publication controls; intermediate tool updates reuse pacing.

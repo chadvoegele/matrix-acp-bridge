@@ -1,3 +1,4 @@
+import type { SessionSnapshot } from "./session-snapshot.js";
 import type { MatrixRoomId } from "./matrix-client.js";
 import type { AcpSessionId } from "./acp-client.js";
 import { conversationKey, type ConversationIdentity } from "./conversation-identity.js";
@@ -10,6 +11,7 @@ export interface SessionRecord {
 
 export type ThreadConversationRecord = Extract<ConversationIdentity, { kind: "thread" }> & {
   readonly sessionId?: AcpSessionId;
+  readonly snapshot?: SessionSnapshot;
 };
 
 export type ConversationRecord =
@@ -83,6 +85,7 @@ export class InMemorySessionStore implements SessionStore {
       kind: "thread",
       roomId: identity.roomId,
       threadRootEventId: identity.threadRootEventId,
+      ...(current.kind === "thread" && current.snapshot ? { snapshot: current.snapshot } : {}),
     });
     return true;
   }

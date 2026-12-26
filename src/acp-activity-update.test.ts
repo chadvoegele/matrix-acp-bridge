@@ -210,6 +210,7 @@ void test("normalizes optional fields, nulls, and JSON input without retaining r
       { type: "diff", path: "file", oldText: null, newText: "new" },
       { type: "terminal", terminalId: "term" },
     ],
+    unsupportedContent: true,
     rawInput: { nested: [1, true, null, "text"] },
     rawOutput: null,
     terminalExit: { terminalId: "term", exitCode: 0, signal: null },

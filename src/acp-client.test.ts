@@ -220,6 +220,32 @@ function steer(client: AcpClient, sessionId: string, text: string, timeoutMs = 1
   return client.steer(sessionId, text, timeoutMs);
 }
 
+void test("session info keeps public title and summary through SDK validation only", async () => {
+  const input = createFakeInput();
+  const output = createFakeOutput();
+  const client = newClient(input, output);
+  await initialize(client, input, output);
+  const sessionId = await createSession(client, input, output);
+  const updates: unknown[] = [];
+  client.onUpdate((update) => updates.push(update));
+  for (const fields of [
+    { title: "Title" },
+    { summary: "Short" },
+    { _meta: { summary: "Later", private: "discard" } },
+  ]) {
+    input.push(
+      rpcNotification("session/update", { sessionId, update: { sessionUpdate: "session_info_update", ...fields } }),
+    );
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(updates, [
+    { sessionId, kind: "session_info_update", title: "Title" },
+    { sessionId, kind: "session_info_update", summary: "Short" },
+    { sessionId, kind: "session_info_update", summary: "Later" },
+  ]);
+  await client.close();
+});
+
 void test("binds exact ACP v1 initialize and lazy session/new requests", async () => {
   const input = createFakeInput();
   const output = createFakeOutput();

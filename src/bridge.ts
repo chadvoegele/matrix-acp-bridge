@@ -3,6 +3,7 @@ import { MatrixDelivery, type DeliveryOptions } from "./matrix-delivery.js";
 import { PromptPermits } from "./prompt-permits.js";
 import { createCancellationController } from "./cancellation.js";
 import { randomUUID } from "node:crypto";
+import { rejectedSnapshot, ThreadSnapshots, type SessionSnapshot } from "./session-snapshot.js";
 import { SessionOutput } from "./session-output.js";
 import { ConversationPublication } from "./conversation-publication.js";
 import type { MatrixSafeHtml } from "./matrix-html.js";
@@ -24,7 +25,7 @@ import {
 } from "./authorization.js";
 import { conversationIdentityForEvent, conversationKey, type ConversationIdentity } from "./conversation-identity.js";
 import { InMemorySessionStore } from "./session-store.js";
-import type { MatrixOutputRouting } from "./matrix-message-content.js";
+import { matrixHtmlContentBytes, reservedSessionBytes, type MatrixOutputRouting } from "./matrix-message-content.js";
 import type { SessionStore } from "./session-store.js";
 import type { AcpClient, AcpOutcome, AcpSession, AcpSessionId, AcpUpdate } from "./acp-client.js";
 import {
@@ -113,6 +114,7 @@ interface RoomState {
 }
 
 interface ConversationState {
+  snapshots?: ThreadSnapshots;
   readonly identity: ConversationIdentity;
   readonly room: RoomState;
   readonly waiting: MutableQueueEntry[];
@@ -145,6 +147,7 @@ interface ActiveRun {
 }
 
 interface SessionRendering {
+  readonly snapshots: ThreadSnapshots | undefined;
   readonly output: SessionOutput;
   readonly queue: ConversationPublication;
 }
@@ -698,7 +701,13 @@ export class BridgeCoordinator {
     if (admission.kind === "oversized") {
       if (!(await this.#completeTerminal(terminalCompletion))) return;
       this.#receipt(event);
-      await this.#deliverDescriptor(roomId, eventId, { kind: "oversized" }, routing);
+      const snapshot =
+        identity.kind === "thread" &&
+        inboundRouting.threadRootEventId === undefined &&
+        typeof event.content.body === "string"
+          ? rejectedSnapshot(event.content.body, admission.response.text)
+          : undefined;
+      await this.#deliverDescriptor(roomId, eventId, { kind: "oversized" }, routing, snapshot);
       return;
     }
     const normalized = admission.event;
@@ -795,8 +804,13 @@ export class BridgeCoordinator {
     return (
       this.#rooms.get(identity.roomId)?.conversations.has(conversationKey(identity)) === true ||
       this.#sessionStore.getConversationRecord(identity) !== undefined ||
-      (this.#loadSession && this.#stateStore?.getConversationRecord(identity) !== undefined)
+      this.#storedThread(identity) !== undefined
     );
+  }
+
+  #storedThread(identity: ConversationIdentity) {
+    const record = this.#stateStore?.getConversationRecord(identity);
+    return record?.kind === "thread" && (this.#loadSession || record.snapshot) ? record : undefined;
   }
 
   #admit(event: InboundMatrixEvent): AcceptedInboundDecision | OversizedInboundDecision | "ignored" | "duplicate" {
@@ -1074,6 +1088,42 @@ export class BridgeCoordinator {
     return false;
   }
 
+  #startSnapshots(conversation: ConversationState, event: NormalizedInboundEvent): void {
+    const { identity } = conversation;
+    if (identity.kind !== "thread") return;
+    const previous = this.#storedThread(identity) ?? this.#sessionStore.getConversationRecord(identity);
+    conversation.snapshots ??= new ThreadSnapshots(
+      previous?.kind === "thread" ? previous.snapshot : undefined,
+      async (snapshot) => {
+        try {
+          const sessionId = conversation.sessionId ?? this.#sessionStore.getConversationRecord(identity)?.sessionId;
+          const record = { ...identity, snapshot, ...(sessionId ? { sessionId } : {}) };
+          this.#sessionStore.setConversationRecord(record);
+          const durableId = this.#loadSession ? (sessionId ?? this.#storedThread(identity)?.sessionId) : undefined;
+          await this.#stateStore?.setConversationRecord({
+            ...identity,
+            snapshot,
+            ...(durableId ? { sessionId: durableId } : {}),
+          });
+        } catch {
+          this.#triggerFatal({ code: "state", message: "Private bridge state failure" });
+        }
+      },
+      reservedSessionBytes(routingForEvent(event), this.#config.limits.maxMatrixMessageBytes),
+    );
+    conversation.snapshots.start(identity.threadRootEventId === event.eventId ? event.body : "");
+    if (conversation.sessionId) this.#renderingBySession.get(conversation.sessionId)?.queue.refreshSnapshot();
+  }
+
+  #finishSnapshots(conversation: ConversationState): void {
+    const snapshots = conversation.snapshots;
+    if (snapshots?.current?.status !== "active") return;
+    const rendering = conversation.sessionId ? this.#renderingBySession.get(conversation.sessionId) : undefined;
+    if (rendering) snapshots.answer(rendering.output.pendingAnswer);
+    snapshots.finish();
+    rendering?.queue.refreshSnapshot();
+  }
+
   async #executeRun(run: ActiveRun): Promise<void> {
     try {
       if (this.#stopping || this.#fatal !== undefined) {
@@ -1117,8 +1167,18 @@ export class BridgeCoordinator {
         return;
       }
 
+      if (run.conversation.identity.kind === "thread") {
+        if (!(await this.#prepareSessionState())) return;
+        this.#startSnapshots(run.conversation, run.entry.event);
+        await run.conversation.snapshots?.ready;
+        if (this.#fatal) return;
+      }
       const resolution = await this.#sessionForConversation(run.conversation);
       if (resolution.session === undefined) {
+        if (run.conversation.snapshots) {
+          this.#finishSnapshots(run.conversation);
+          await run.conversation.snapshots.ready;
+        }
         if (resolution.methodFailure === true) {
           if (!(await this.#completeTerminal(run.entry.terminalCompletion))) return;
           await this.#deliverDescriptor(
@@ -1126,6 +1186,7 @@ export class BridgeCoordinator {
             run.entry.event.eventId,
             { kind: "error" },
             routingForEvent(run.entry.event),
+            run.conversation.snapshots?.current,
           );
           return;
         }
@@ -1175,6 +1236,10 @@ export class BridgeCoordinator {
         return;
       }
 
+      if (run.conversation.snapshots) {
+        this.#finishSnapshots(run.conversation);
+        await run.conversation.snapshots.ready;
+      }
       const response: RenderableResponse = prompt.timedOut ? { kind: "timeout" } : outcome;
       if (!prompt.timedOut && outcome.kind === "turn" && outcome.stopReason === "end_turn") {
         this.#stopTyping(run);
@@ -1193,8 +1258,14 @@ export class BridgeCoordinator {
       if (!(await this.#completeTerminal(run.entry.terminalCompletion))) {
         return;
       }
-      await this.#deliverParts(run.room, parts, { retry: true });
+      await this.#deliverParts(run.room, this.#attachSnapshot(parts, run.conversation.snapshots?.current), {
+        retry: true,
+      });
     } finally {
+      if (run.conversation.snapshots?.current?.status === "active") {
+        this.#finishSnapshots(run.conversation);
+        await run.conversation.snapshots.ready;
+      }
       void this.#stopTyping(run);
       this.#finishRun(run);
     }
@@ -1212,7 +1283,9 @@ export class BridgeCoordinator {
     const generation = randomUUID();
     const cancellation = createCancellationController();
     let revision = 0;
+    const snapshots = conversation.snapshots;
     const queue = new ConversationPublication({
+      ...(snapshots ? { snapshots } : {}),
       maximumPending:
         this.#config.limits.maxActivityEventsPerMessage + this.#config.limits.maxQueuedTurnsPerConversation,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
@@ -1230,6 +1303,8 @@ export class BridgeCoordinator {
               ...routing,
               roomId: conversation.identity.roomId,
               transactionId: `matrix-acp-${kind}-${generation}-${revision++}`,
+              ...(rendered.snapshot ? { snapshot: rendered.snapshot } : {}),
+              ...(rendered.activity ? { activity: rendered.activity } : {}),
               body: rendered.body,
               formattedBody: rendered.formattedBody as MatrixSafeHtml,
               ...(rendered.targetEventId === undefined ? {} : { targetEventId: rendered.targetEventId }),
@@ -1246,6 +1321,7 @@ export class BridgeCoordinator {
     queue.onStop(() => cancellation.cancel());
     const output = new SessionOutput({
       settings: this.#config.matrix,
+      ...(snapshots ? { onAnswer: (text: string) => snapshots.answer(text) } : {}),
       maxOutputBytes: this.#config.limits.maxOutputBytes,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
       maxEventsPerCard: this.#config.limits.maxActivityEventsPerMessage,
@@ -1256,7 +1332,7 @@ export class BridgeCoordinator {
       clock: this.#clock,
       onAbandoned: (reason) => this.#reportRenderingAbandoned("activity", reason),
     });
-    const rendering = { output, queue };
+    const rendering = { output, queue, snapshots };
     this.#renderingBySession.set(sessionId, rendering);
     return rendering;
   }
@@ -1417,7 +1493,7 @@ export class BridgeCoordinator {
         this.#sessionStatePreparation = (
           this.#loadSession
             ? this.#stateStore.pruneSessionMappings(this.#config.matrix.allowedRooms)
-            : this.#stateStore.discardSessionMappings()
+            : this.#stateStore.discardSessionMappings(this.#config.matrix.allowedRooms)
         ).then(() => {});
       } catch {
         this.#triggerFatal({
@@ -1453,7 +1529,7 @@ export class BridgeCoordinator {
       maxOutputBytes: this.#config.limits.maxOutputBytes,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
     });
-    await this.#deliverParts(run.room, parts, {
+    await this.#deliverParts(run.room, this.#attachSnapshot(parts, run.conversation.snapshots?.current), {
       allowDuringStop: true,
       retry: false,
     });
@@ -1668,7 +1744,27 @@ export class BridgeCoordinator {
       }
       if (typeof update.text !== "string") return;
     }
-    this.#renderingBySession.get(update.sessionId)?.output.accept(update);
+    const rendering = this.#renderingBySession.get(update.sessionId);
+    if (update.kind === "session_info_update") {
+      rendering?.snapshots?.metadata(update.title, update.summary);
+      rendering?.queue.refreshSnapshot();
+      return;
+    }
+    rendering?.output.accept(update);
+  }
+
+  #attachSnapshot(parts: readonly RenderedMatrixPart[], snapshot?: SessionSnapshot): readonly RenderedMatrixPart[] {
+    if (!snapshot) return parts;
+    return parts.map((part) => {
+      if (!part.formattedBody) return part;
+      const bytes = matrixHtmlContentBytes({
+        ...part,
+        formattedBody: part.formattedBody,
+        body: part.content.body,
+        snapshot,
+      });
+      return bytes <= this.#config.limits.maxMatrixMessageBytes ? { ...part, snapshot } : part;
+    });
   }
 
   async #deliverDescriptor(
@@ -1676,6 +1772,7 @@ export class BridgeCoordinator {
     inboundEventId: MatrixEventId,
     descriptor: MatrixResponseDescriptor,
     routing: MatrixOutputRouting = {},
+    snapshot?: SessionSnapshot,
   ): Promise<void> {
     if (this.#stopping || this.#fatal !== undefined) {
       return;
@@ -1688,7 +1785,7 @@ export class BridgeCoordinator {
       maxOutputBytes: this.#config.limits.maxOutputBytes,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
     });
-    await this.#deliverParts(this.#room(roomId), parts, { retry: true });
+    await this.#deliverParts(this.#room(roomId), this.#attachSnapshot(parts, snapshot), { retry: true });
   }
 
   async #deliverParts(

@@ -135,6 +135,41 @@ void test("pending thought prevents card finish when its last tool ends", async 
   assert.ok(final.targetEventId);
 });
 
+void test("grouped snapshots keep anonymous IDs across invisible patches, collapse and late completion", async () => {
+  const f = createFixture();
+  f.tool("first");
+  f.output.accept({ sessionId: "session", kind: "tool_call", title: "anonymous", status: "completed" });
+  await f.queue.waitForIdle();
+  const before = f.calls.at(-1)!.activity!;
+  const anonymous = before.updates[1]!.toolCallId;
+  assert.ok(anonymous && anonymous !== "first");
+  f.output.accept({
+    sessionId: "session",
+    kind: "tool_call_update",
+    toolCallId: "first",
+    locations: [{ path: "file", line: 2 }],
+  });
+  f.clock.advanceBy(100);
+  await f.queue.waitForIdle();
+  const changed = f.calls.at(-1)!;
+  assert.deepEqual(changed.activity?.updates[0]?.locations, [{ path: "file", line: 2 }]);
+  assert.equal(before.updates[0]!.locations, undefined);
+  f.text("a", "reply");
+  f.tool("another");
+  await f.queue.waitForIdle();
+  f.terminal("first");
+  await f.queue.waitForIdle();
+  const latest = f.calls.at(-1)!;
+  assert.equal(latest.targetEventId, "$event-1");
+  assert.match(latest.formattedBody, /Past agent events/);
+  assert.deepEqual(
+    latest.activity?.updates.map((update) => update.toolCallId),
+    ["first", anonymous],
+  );
+  assert.equal(latest.activity?.updates[0]?.status, "completed");
+  assert.equal(f.calls.find((call) => call.kind === "text")?.activity, undefined);
+});
+
 void test("parallel old cards receive final updates and expanded/collapse barriers survive blocked sends", async () => {
   const f = createFixture();
   let release!: () => void;

@@ -778,7 +778,13 @@ export class InheritedStdioAcpClient implements AcpClient {
     }
 
     if (message.method === CLIENT_METHODS.session_update) {
-      return isAcpUpdateNotification(message.params);
+      if (!isAcpUpdateNotification(message.params)) return false;
+      const { update } = message.params;
+      // ACP 1 strips nonstandard fields outside _meta during SDK parsing.
+      if (update.sessionUpdate === "session_info_update" && typeof update.summary === "string") {
+        update._meta = { ...(isRecord(update._meta) ? update._meta : {}), summary: update.summary };
+      }
+      return true;
     }
 
     if (message.method === CLIENT_METHODS.session_request_permission) {

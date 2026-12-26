@@ -441,6 +441,14 @@ void test("reuses an unlocked stale lock file and redacts lock failures", async 
   });
 });
 
+void test("discovery defaults on and accepts only a boolean", async () => {
+  const valid = validConfigText("/tmp/matrix-acp-config-state");
+  const source = (value: string) => valid.replace("[matrix]", `[matrix]\nadvertise = ${value}`);
+  assert.equal(parseConfigText(valid).matrix.advertise, true);
+  assert.equal(parseConfigText(source("false")).matrix.advertise, false);
+  await expectConfigurationError(() => parseConfigText(source('"false"')));
+});
+
 void test("response mode defaults to room and accepts only explicit room or thread", async () => {
   const valid = validConfigText("/tmp/matrix-acp-config-state");
   for (const mode of ["room", "thread"] as const) {
