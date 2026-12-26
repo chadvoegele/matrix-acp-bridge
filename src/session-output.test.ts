@@ -5,6 +5,8 @@ import type { AcpUpdate } from "./acp-activity-update.js";
 import { ConversationPublication } from "./conversation-publication.js";
 import type { MatrixOutputPublication } from "./conversation-publication.js";
 import { SessionOutput } from "./session-output.js";
+import { ThreadSnapshots } from "./session-snapshot.js";
+import { matrixHtmlEditContentBytes } from "./matrix-message-content.js";
 import { FakeClock } from "./test-support/fake-clock.js";
 
 function createFixture(maxRetainedEvents = 20) {
@@ -64,6 +66,60 @@ function createFixture(maxRetainedEvents = 20) {
     },
   };
 }
+
+void test("combined edit budget splits tools and an older card can publish the latest revision once", async () => {
+  const calls: MatrixOutputPublication[] = [];
+  const routing = { threadRootEventId: "$root" };
+  const snapshots = new ThreadSnapshots(undefined, async () => {});
+  snapshots.start("Root");
+  const maxMatrixMessageBytes = 32_768;
+  const queue = new ConversationPublication({
+    routing,
+    snapshots,
+    maxMatrixMessageBytes,
+    maximumPending: 10,
+    onFailure: (reason) => assert.fail(reason),
+    publish: async (_, message) => {
+      calls.push(message);
+      return message.targetEventId ?? `$event-${calls.length}`;
+    },
+  });
+  const output = new SessionOutput({
+    routing,
+    queue,
+    maxMatrixMessageBytes,
+    settings: { agentTextFlushBytes: 256, agentTextQuietMs: 100, agentTextMaxIntervalMs: 250 },
+    maxOutputBytes: 32_768,
+    maxEventsPerCard: 10,
+    maxRetainedEvents: 20,
+    onAbandoned: (reason) => assert.fail(reason),
+  });
+  for (const toolCallId of ["one", "two"]) {
+    output.accept({
+      sessionId: "s",
+      kind: "tool_call",
+      title: "Run",
+      toolCallId,
+      content: [{ type: "content", text: "界".repeat(2200) }],
+    });
+    await queue.waitForIdle();
+  }
+  const originals = calls.filter((message) => !message.targetEventId);
+  assert.deepEqual(
+    originals.map((message) => message.activity?.updates.map((tool) => tool.toolCallId)),
+    [["one"], ["two"]],
+  );
+  const count = calls.length;
+  snapshots.metadata("😀".repeat(80), "\u0001".repeat(180));
+  queue.refreshSnapshot();
+  output.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "one", status: "completed" });
+  await queue.waitForIdle();
+  assert.equal(calls.length, count + 1);
+  assert.equal(calls.at(-1)?.targetEventId, "$event-1");
+  assert.equal(calls.at(-1)?.snapshot, snapshots.current);
+  assert.equal(calls.at(-1)?.activity?.updates[0]?.status, "completed");
+  assert.ok(calls.every((message) => matrixHtmlEditContentBytes({ ...routing, ...message }) <= maxMatrixMessageBytes));
+});
 
 void test("leading blank or control-only thoughts reserve no card entry or timer and do not reduce tool capacity", async () => {
   const f = createFixture(2);

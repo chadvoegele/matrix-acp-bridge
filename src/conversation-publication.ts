@@ -66,6 +66,8 @@ export class ConversationPublication {
 
   #latest: { emitter: Emitter; message: MatrixOutputPublication } | undefined;
 
+  #publishedSnapshot: SessionSnapshot | undefined;
+
   #refresh = false;
 
   refreshSnapshot(): void {
@@ -222,7 +224,7 @@ export class ConversationPublication {
         if (this.#refresh) {
           this.#refresh = false;
           const latest = this.#latest;
-          if (latest && latest.message.snapshot !== this.#options.snapshots?.current) {
+          if (latest && this.#publishedSnapshot !== this.#options.snapshots?.current) {
             await this.#publish(latest.emitter, latest.message);
           }
           continue;
@@ -270,15 +272,17 @@ export class ConversationPublication {
     if (!snapshots) return this.#options.publish(emitter, message);
     const snapshot = snapshots.current;
     await snapshots.ready;
-    if (this.#stopped || !snapshot) return;
+    if (this.#stopped) return;
+    if (!snapshot) return this.#options.publish(emitter, message);
     const enriched = { ...message, snapshot };
     const fits =
       matrixHtmlContentBytes({ ...enriched, ...this.#options.routing }, message.targetEventId) <=
       this.#options.maxMatrixMessageBytes;
     if (!fits && message === this.#latest?.message) return;
     const eventId = await this.#options.publish(emitter, fits ? enriched : message);
+    if (eventId && fits) this.#publishedSnapshot = snapshot;
     if (eventId && (!message.targetEventId || message.targetEventId === this.#latest?.message.targetEventId)) {
-      this.#latest = { emitter, message: { ...enriched, targetEventId: message.targetEventId ?? eventId } };
+      this.#latest = { emitter, message: { ...message, targetEventId: message.targetEventId ?? eventId } };
     }
     return eventId;
   }

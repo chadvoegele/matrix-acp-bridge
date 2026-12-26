@@ -193,7 +193,7 @@ function resultFromContent(tool: AcpToolActivity): Output | undefined {
   if (tool.terminalBytes > 0) {
     const over = tool.terminalBytes > ACTIVITY_RESULT_DETAIL_BYTES;
     const text = over ? `${tool.terminalHead}\n\n${tool.terminalTail}` : tool.terminalSmall;
-    return { segments: [{ text }], plain: text, cut: over, terminal: true };
+    return { segments: [{ text }], plain: text, cut: over || tool.contentCut, terminal: true };
   }
   if (tool.rawFallback) {
     return {
@@ -330,13 +330,20 @@ export function renderActivityCard(
         ? card.events.map((event) => (event.type === "tool" ? limitToolDetail(event, budget) : event))
         : card.events;
     const activity = events === card.events ? (structured ? initialActivity : undefined) : activitySnapshot(events);
-    const entries = events.map((event) => renderAcpActivity(event, budget));
+    // A structured card must shrink at the source, not independently in its HTML renderer.
+    const entries = events.map((event) => renderAcpActivity(event, activity ? Number.MAX_SAFE_INTEGER : budget));
     const body = entries.map((entry) => entry.body).join("\n");
     const html = entries.map((entry) => entry.formattedBody).join("\n");
     const folded = `${wrapperStart}${html}</details>`;
     const rendered = { body, formattedBody: card.collapsed ? folded : html, ...(activity ? { activity } : {}) };
     // Folding changes only presentation, never the retained snapshot.
     if (measure(activity ? { ...rendered, formattedBody: folded } : rendered) <= maxMessageBytes) return rendered;
+    if (!structured && budget === initialBudget) {
+      // Keep short results readable even when the styled status rails alone exceed the edit budget.
+      const plainHtml = `<pre>${escapeHtml(body)}</pre>`;
+      const compact = { body, formattedBody: card.collapsed ? `${wrapperStart}${plainHtml}</details>` : plainHtml };
+      if (measure(compact) <= maxMessageBytes) return compact;
+    }
     if (budget <= 16 && structured) {
       structured = false;
       budget = initialBudget;

@@ -106,6 +106,19 @@ Restart after changing `matrix.response_mode` or `matrix.allowed_rooms`. The bri
 
 If `bridge-discovery-denied` appears, check the logged room and required power. The event threshold overrides `state_default` (normally 50). If needed, a room administrator can merge `"me.voegele.acp.bridge": 0` into the existing `events` map in `m.room.power_levels`, preserving all other fields and thresholds. This permits **all members at level 0 or higher** to send this event type. The bridge never changes permissions. It retries pending writes on power changes or restart. Ordinary chat continues without discovery.
 
+## Thread replies
+
+In `thread` mode the bridge publishes standard Matrix text and HTML. `body` preserves Markdown source. Each agent reply carries `me.voegele.acp.session` (version 1): a persisted revision, title, public summary or labeled excerpt, and turn status. A refused root has status `rejected`; administrative notices and rejected follow-ups do not change the conversation.
+
+```text
+ACP updates → text or tool collector → bounded rendering → per-session queue → Matrix SDK
+             public metadata → persisted revision ────────────────┘
+```
+
+Tool cards add `me.voegele.acp.activity` (ACP 1), a complete list of merged tool calls. Thread replies omit private thoughts and raw tool inputs and outputs. Unsupported cards use ordinary text and HTML. Edits target the original event and put the fields only in `m.new_content`. Late metadata updates reuse the current reply rather than posting an extra message.
+
+The bridge measures serialized UTF-8 including routing, HTML, extensions and edit fallback. It splits new cards and shortens growing results with a truncation marker. Required encryption caps the configured content budget at 32,768 bytes to leave room for Megolm and the Matrix envelope. The SDK encrypts the complete message, including replacements.
+
 ## Encryption Setup
 
 Stop the daemon and then run:

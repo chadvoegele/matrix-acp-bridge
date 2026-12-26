@@ -11,7 +11,7 @@ import { systemClock, clampTimerMilliseconds } from "./clock.js";
 import type { CancellationController, Unsubscribe } from "./cancellation.js";
 import type { Clock, TimerHandle } from "./clock.js";
 import type { DiagnosticFields, DiagnosticSink, FatalError, FatalErrorListener } from "./diagnostics.js";
-import type { BridgeConfig } from "./config.js";
+import { DEFAULT_LIMITS, type BridgeConfig } from "./config.js";
 import { selectMessageDelivery, type MessageDeliveryProvenance } from "./message-delivery.js";
 import { isRecord } from "./object-validation.js";
 import {
@@ -381,7 +381,13 @@ export class BridgeCoordinator {
       throw new TypeError("BridgeCoordinator requires ACP and Matrix adapters");
     }
 
-    this.#config = options.config;
+    const { matrix: matrixConfig, limits } = options.config;
+    // Leave room for Megolm, base64 and the signed event even with a larger operator limit.
+    const maxMatrixMessageBytes =
+      matrixConfig.encryption === "required"
+        ? Math.min(limits.maxMatrixMessageBytes, DEFAULT_LIMITS.maxMatrixMessageBytes)
+        : limits.maxMatrixMessageBytes;
+    this.#config = { ...options.config, limits: { ...limits, maxMatrixMessageBytes } };
     this.#acp = acp;
     this.#matrix = matrix;
     this.#clock = options.clock ?? systemClock;

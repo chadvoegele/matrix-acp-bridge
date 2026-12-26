@@ -2758,6 +2758,73 @@ void test("a quoted thread prompt ending in reset remains prompt text and preser
   await bridge.stop();
 });
 
+void test("encrypted thread budgets preserve Markdown source and both fields on late card replacements", async () => {
+  const matrix = new FakeLiveMatrix();
+  const acp = new FakeAcp();
+  const pending = heldPrompts(acp);
+  const settings = threadConfig({ maxMatrixMessageBytes: 65_536, maxOutputBytes: 100_000 });
+  const bridge = new BridgeCoordinator({
+    config: { ...settings, matrix: { ...settings.matrix, encryption: "required" } },
+    acp,
+    matrix,
+  });
+  const turn = bridge.handleTimelineEvent({ ...event("$root"), isPlaintext: false, isEncrypted: true });
+  await waitFor(() => pending.size === 1);
+  const sessionId = acp.promptCalls[0]!.sessionId;
+  acp.emit({ sessionId, kind: "session_info_update", title: "😀".repeat(80), summary: "界".repeat(180) });
+  const source = '**Quoted** "<&😀>"\n\n'.repeat(800);
+  acp.emit({ sessionId, kind: "agent_message_chunk", messageId: "answer", text: source });
+  acp.emit({
+    sessionId,
+    kind: "tool_call",
+    toolCallId: "a",
+    toolKind: "read",
+    title: "Read",
+    rawInput: { path: "private-input" },
+    rawOutput: { content: [{ text: "private-output" }] },
+  });
+  await waitFor(() => !!matrix.html.at(-1)?.activity);
+  const originals = matrix.html.slice(0, -1);
+  assert.ok(originals.length > 1);
+  assert.ok(originals.every((part) => !part.activity));
+  assert.equal(originals.map((part) => part.body).join(""), source);
+  pending.get("hello")?.({ kind: "turn", stopReason: "end_turn" });
+  await turn;
+  await waitFor(() => matrix.html.at(-1)?.snapshot?.status === "idle");
+  const target = matrix.html.at(-1)!.targetEventId;
+  assert.ok(target);
+  acp.emit({
+    sessionId,
+    kind: "tool_call_update",
+    toolCallId: "a",
+    status: "failed",
+    terminalOutput: { data: "<&😀".repeat(4000) + "end" },
+  });
+  await waitFor(() => matrix.html.at(-1)?.activity?.updates[0]?.status === "failed");
+  const final = matrix.html.at(-1)!;
+  acp.emit({ sessionId, kind: "session_info_update", title: "Late title" });
+  await waitFor(() => matrix.html.at(-1)?.snapshot?.title === "Late title");
+  const late = matrix.html.at(-1)!;
+  assert.equal(late.targetEventId, target);
+  assert.equal(late.body, final.body);
+  assert.match(late.body, /truncated/u);
+  assert.equal(late.formattedBody, final.formattedBody);
+  assert.deepEqual(late.activity, final.activity);
+  assert.doesNotMatch(JSON.stringify(matrix.html), /private-/u);
+  for (const message of matrix.html) {
+    assert.ok(message.snapshot);
+    const content = matrixHtmlContent(message, message.targetEventId);
+    assert.ok(Buffer.byteLength(JSON.stringify(content)) <= 32_768);
+    if (!message.targetEventId) continue;
+    assert.equal(message.targetEventId, target);
+    assert.deepEqual(content["m.new_content"], matrixHtmlContent(message));
+    assert.equal(content["me.voegele.acp.session"], undefined);
+    assert.equal(content["me.voegele.acp.activity"], undefined);
+    assert.equal(content.formatted_body, `* ${message.formattedBody}`);
+  }
+  await bridge.stop();
+});
+
 void test("thread snapshots serialize idle and late metadata edits with the latest public prose", async () => {
   const matrix = new FakeLiveMatrix();
   const clock = new FakeClock();
@@ -3311,7 +3378,7 @@ void test("thread prompt permits release before publication while typing waits f
   await bridge.stop();
 });
 
-void test("simultaneous thread output isolates text splits, tools, thoughts and late archived edits", async () => {
+void test("simultaneous thread output isolates splits and late archived edits without exposing thoughts", async () => {
   const acp = new FakeAcp();
   const pending = heldPrompts(acp);
   const matrix = new FakeLiveMatrix();
@@ -3375,7 +3442,7 @@ void test("simultaneous thread output isolates text splits, tools, thoughts and 
   await waitFor(() => [0, 1].every((index) => matrix.html.some(({ body }) => body.includes(`late result ${index}`))));
   for (const [index, root] of ["$live-root-a", "$live-root-b"].entries()) {
     const messages = matrix.html.filter(({ threadRootEventId }) => threadRootEventId === root);
-    assert.ok(messages.some(({ body }) => body.includes(`thought ${index}`)));
+    assert.doesNotMatch(JSON.stringify(messages), /thought |closing /u);
     assert.ok(messages.some(({ body }) => body.includes(`late result ${index}`)));
     assert.ok(messages.filter(({ body }) => body.includes(`answer ${index}`)).length > 1);
     assert.equal(

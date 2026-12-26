@@ -39,6 +39,8 @@ export class SessionOutput {
 
   readonly #tools: ToolCollector;
 
+  readonly #threaded: boolean;
+
   #responseId: string | undefined;
 
   #hasIdentifiedThought = false;
@@ -46,14 +48,15 @@ export class SessionOutput {
   #closed = false;
 
   constructor(options: SessionOutputOptions) {
-    const reserve = options.onAnswer ? reservedSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes) : 0;
+    this.#threaded = options.routing?.threadRootEventId !== undefined;
+    const reserve = reservedSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes);
     const measure = (rendered: MatrixHtmlBody) =>
       reserve + matrixHtmlEditContentBytes({ ...rendered, ...options.routing });
     this.#cards = new ActivityCardCollector({
       limits: {
         maxEvents: options.maxEventsPerCard,
         maxMessageBytes: options.maxMatrixMessageBytes,
-        measure: (card) => measure(renderActivityCard(card, Number.MAX_SAFE_INTEGER, measure)),
+        measure: (card) => measure(renderActivityCard({ ...card, collapsed: true }, Number.MAX_SAFE_INTEGER, measure)),
       },
       maxRetainedEvents: options.maxRetainedEvents,
       onCapacity: () => options.queue.shed(),
@@ -117,10 +120,13 @@ export class SessionOutput {
   accept(update: AcpUpdate): void {
     if (this.#closed) return;
     if (update.kind === "tool_call" || update.kind === "tool_call_update") {
-      this.#tools.accept(update);
+      // Thread fallbacks are public too. Never derive a path, script or result from raw fields.
+      const { rawInput: _input, rawOutput: _output, ...display } = update;
+      this.#tools.accept(this.#threaded ? display : update);
       return;
     }
     if (update.kind !== "agent_message_chunk" && update.kind !== "agent_thought_chunk") return;
+    if (this.#threaded && update.kind === "agent_thought_chunk") return;
     if (!isUsableMessageId(update.messageId)) return;
     if (update.messageId !== this.#responseId) {
       this.#messages.finish();
