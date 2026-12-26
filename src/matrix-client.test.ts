@@ -361,13 +361,23 @@ function discoveryClient() {
       [...sdk.rooms.keys()].map((roomId) => ({
         ...room(roomId),
         currentState: {
-          getMember: () => ({ powerLevel: settings.power }),
-          getStateEvents: (type: string, key: string) => {
-            if (type === "m.room.power_levels") return event({ content: settings.levels });
-            return type === discoveryType && key === BRIDGE_USER_ID ? (ads.get(roomId) ?? null) : null;
-          },
+          getStateEvents: (type: string, key: string) =>
+            type === discoveryType && key === BRIDGE_USER_ID ? ads.get(roomId) : null,
         },
       })),
+    async roomState(roomId: string) {
+      const ad = ads.get(roomId);
+      return [
+        {
+          type: "m.room.power_levels",
+          state_key: "",
+          content: { users: { [BRIDGE_USER_ID]: settings.power }, ...settings.levels },
+        },
+        ...(ad
+          ? [{ type: discoveryType, state_key: BRIDGE_USER_ID, sender: ad.getSender()!, content: ad.getContent() }]
+          : []),
+      ];
+    },
     async sendStateEvent(...args: unknown[]) {
       writes.push(args);
       if (settings.forbidden) throw Object.assign(new Error("private"), { httpStatus: 403 });
@@ -409,6 +419,17 @@ void test("daemon reconciles its own state on config changes, not on disconnect 
     await adapter.stop();
     assert.deepEqual(writes, expected ? [[ROOM_ID, discoveryType, expected, BRIDGE_USER_ID]] : []);
   }
+});
+
+void test("validated state wins over a stale advertisement in the SDK timeline", async () => {
+  const { client, settings, writes } = discoveryClient();
+  settings.power = 50;
+  const cached = event({ sender: BRIDGE_USER_ID, content: threadAd });
+  client.getRooms = () => [{ ...room(), currentState: { getStateEvents: () => cached } }];
+  const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "token", { client });
+  await adapter.start();
+  assert.deepEqual(writes, [[ROOM_ID, discoveryType, threadAd, BRIDGE_USER_ID]]);
+  await adapter.stop();
 });
 
 void test("removed rooms withdraw only existing self-authored state", async () => {
