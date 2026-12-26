@@ -5,7 +5,12 @@ import { ActivityCardCollector } from "./activity-card-collector.js";
 import type { Clock } from "./clock.js";
 import type { AgentTextSettings } from "./config.js";
 import type { ConversationPublication } from "./conversation-publication.js";
-import { matrixHtmlEditContentBytes, type MatrixHtmlBody, type MatrixOutputRouting } from "./matrix-message-content.js";
+import {
+  reservedSessionBytes,
+  matrixHtmlEditContentBytes,
+  type MatrixHtmlBody,
+  type MatrixOutputRouting,
+} from "./matrix-message-content.js";
 import { renderMatrixTextChunks } from "./matrix-text-rendering.js";
 import { renderOutput } from "./output-sink.js";
 import { TextCollector } from "./text-collector.js";
@@ -20,6 +25,7 @@ interface SessionOutputOptions {
   readonly queue: ConversationPublication;
   readonly routing?: MatrixOutputRouting;
   readonly clock?: Clock;
+  readonly onAnswer?: (text: string) => void;
   readonly onAbandoned: (reason: "lifecycle") => void;
 }
 
@@ -40,7 +46,9 @@ export class SessionOutput {
   #closed = false;
 
   constructor(options: SessionOutputOptions) {
-    const measure = (rendered: MatrixHtmlBody) => matrixHtmlEditContentBytes({ ...rendered, ...options.routing });
+    const reserve = options.onAnswer ? reservedSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes) : 0;
+    const measure = (rendered: MatrixHtmlBody) =>
+      reserve + matrixHtmlEditContentBytes({ ...rendered, ...options.routing });
     this.#cards = new ActivityCardCollector({
       limits: {
         maxEvents: options.maxEventsPerCard,
@@ -59,7 +67,10 @@ export class SessionOutput {
       ...options,
       sink: renderOutput(
         options.queue.messages,
-        (content) => renderMatrixTextChunks(content.text, options.maxMatrixMessageBytes, measure),
+        (content) => {
+          options.onAnswer?.(content.text);
+          return renderMatrixTextChunks(content.text, options.maxMatrixMessageBytes, measure);
+        },
         () => options.queue.fail("delivery"),
       ),
     });
@@ -85,6 +96,10 @@ export class SessionOutput {
       this.#tools.stop();
       this.#cards.close();
     });
+  }
+
+  get pendingAnswer(): string {
+    return this.#messages.pendingText;
   }
 
   get retainedEvents(): number {

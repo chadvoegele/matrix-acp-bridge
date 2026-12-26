@@ -1,4 +1,5 @@
 import { systemClock, type Clock } from "./clock.js";
+import type { SessionSnapshot, ThreadSnapshots } from "./session-snapshot.js";
 import type { MatrixEventId } from "./matrix-client.js";
 import { matrixHtml } from "./matrix-html.js";
 import {
@@ -33,6 +34,7 @@ interface Publication {
 }
 
 export interface MatrixOutputPublication extends MatrixHtmlBody {
+  readonly snapshot?: SessionSnapshot;
   readonly id: string;
   readonly partIndex: number;
   readonly targetEventId?: MatrixEventId;
@@ -42,6 +44,7 @@ interface ConversationPublicationOptions {
   readonly maximumPending: number;
   readonly maxMatrixMessageBytes: number;
   readonly routing?: MatrixOutputRouting;
+  readonly snapshots?: ThreadSnapshots;
   readonly publish: (emitter: Emitter, publication: MatrixOutputPublication) => Promise<MatrixEventId | undefined>;
   readonly onFailure: (reason: PublicationFailure) => void;
   readonly clock?: Clock;
@@ -60,6 +63,16 @@ export class ConversationPublication {
   #stopped = false;
 
   #active: LiveOutput | undefined;
+
+  #latest: { emitter: Emitter; message: MatrixOutputPublication } | undefined;
+
+  #refresh = false;
+
+  refreshSnapshot(): void {
+    if (this.#stopped || !this.#options.snapshots) return;
+    this.#refresh = true;
+    this.#start();
+  }
 
   #episode: { recoveredAt: number | undefined; dropped: number; notified: boolean } | undefined;
 
@@ -196,7 +209,8 @@ export class ConversationPublication {
         this.fail("delivery");
       } finally {
         this.#running = undefined;
-        if (!this.#stopped && (this.#pending.length > 0 || this.#episode?.notified === false)) this.#start();
+        if (!this.#stopped && (this.#refresh || this.#pending.length > 0 || this.#episode?.notified === false))
+          this.#start();
       }
     });
   }
@@ -205,6 +219,14 @@ export class ConversationPublication {
     while (!this.#stopped) {
       const publication = this.#pending.shift();
       if (publication === undefined) {
+        if (this.#refresh) {
+          this.#refresh = false;
+          const latest = this.#latest;
+          if (latest && latest.message.snapshot !== this.#options.snapshots?.current) {
+            await this.#publish(latest.emitter, latest.message);
+          }
+          continue;
+        }
         const episode = this.#episode;
         if (episode === undefined || episode.notified) return;
         episode.notified = true;
@@ -243,6 +265,24 @@ export class ConversationPublication {
     this.#options.onCapacity?.("recovered", this.#episode.dropped, this.#options.maximumPending);
   }
 
+  async #publish(emitter: Emitter, message: MatrixOutputPublication): Promise<MatrixEventId | undefined> {
+    const snapshots = this.#options.snapshots;
+    if (!snapshots) return this.#options.publish(emitter, message);
+    const snapshot = snapshots.current;
+    await snapshots.ready;
+    if (this.#stopped || !snapshot) return;
+    const enriched = { ...message, snapshot };
+    const fits =
+      matrixHtmlContentBytes({ ...enriched, ...this.#options.routing }, message.targetEventId) <=
+      this.#options.maxMatrixMessageBytes;
+    if (!fits && message === this.#latest?.message) return;
+    const eventId = await this.#options.publish(emitter, fits ? enriched : message);
+    if (eventId && (!message.targetEventId || message.targetEventId === this.#latest?.message.targetEventId)) {
+      this.#latest = { emitter, message: { ...enriched, targetEventId: message.targetEventId ?? eventId } };
+    }
+    return eventId;
+  }
+
   async #deliver({ emitter, id, state, parts }: Publication): Promise<void> {
     const routing = this.#options.routing ?? {};
     const count = Math.max(parts.length, state.parts.length);
@@ -255,7 +295,7 @@ export class ConversationPublication {
         continue;
       if (matrixHtmlContentBytes({ ...rendered, ...routing }, previous?.eventId) > this.#options.maxMatrixMessageBytes)
         throw new RangeError("output exceeds Matrix event size");
-      const eventId = await this.#options.publish(emitter, {
+      const eventId = await this.#publish(emitter, {
         ...rendered,
         id,
         partIndex: index,

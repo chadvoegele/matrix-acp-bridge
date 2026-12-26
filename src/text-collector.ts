@@ -41,6 +41,10 @@ export class TextCollector {
     this.#scheduler = new PublicationScheduler(options.settings, () => this.#emit(), options.clock);
   }
 
+  get pendingText(): string {
+    return this.#scheduler.dirty ? this.#text : "";
+  }
+
   get hasPendingText(): boolean {
     return this.#scheduler.dirty;
   }
