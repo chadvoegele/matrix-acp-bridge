@@ -5,15 +5,18 @@ import type { AcpUpdate } from "./acp-activity-update.js";
 import { ConversationPublication } from "./conversation-publication.js";
 import type { MatrixOutputPublication } from "./conversation-publication.js";
 import { SessionOutput } from "./session-output.js";
+import { ConversationMetadata } from "./conversation-metadata.js";
+import { matrixHtmlEditContentBytes } from "./matrix-message-content.js";
 import { FakeClock } from "./test-support/fake-clock.js";
 
-function createFixture(maxRetainedEvents = 20) {
+function createFixture(maxRetainedEvents = 20, routing = {}) {
   const clock = new FakeClock();
   const calls: (MatrixOutputPublication & { kind: string })[] = [];
   const failures: string[] = [];
   // eslint-disable-next-line unicorn/consistent-function-scoping -- Fixture-specific transport gate.
   let send: () => Promise<void> = () => Promise.resolve();
   const queue = new ConversationPublication({
+    routing,
     maximumPending: 20,
     maxMatrixMessageBytes: 4096,
     onFailure: (reason) => failures.push(reason),
@@ -64,6 +67,59 @@ function createFixture(maxRetainedEvents = 20) {
     },
   };
 }
+
+void test("combined edit budget splits tools and an older card can publish the latest revision once", async () => {
+  const calls: MatrixOutputPublication[] = [];
+  const routing = { threadRootEventId: "$root" };
+  const metadata = new ConversationMetadata();
+  metadata.startTurn("Root");
+  const maxMatrixMessageBytes = 32_768;
+  const queue = new ConversationPublication({
+    routing,
+    metadata,
+    maxMatrixMessageBytes,
+    maximumPending: 10,
+    onFailure: (reason) => assert.fail(reason),
+    publish: async (_, message) => {
+      calls.push(message);
+      return message.targetEventId ?? `$event-${calls.length}`;
+    },
+  });
+  const output = new SessionOutput({
+    queue,
+    maxMatrixMessageBytes,
+    settings: { agentTextFlushBytes: 256, agentTextQuietMs: 100, agentTextMaxIntervalMs: 250 },
+    maxOutputBytes: 32_768,
+    maxEventsPerCard: 10,
+    maxRetainedEvents: 20,
+    onAbandoned: (reason) => assert.fail(reason),
+  });
+  for (const toolCallId of ["one", "two"]) {
+    output.accept({
+      sessionId: "s",
+      kind: "tool_call",
+      title: "Run",
+      toolCallId,
+      content: [{ type: "content", text: "界".repeat(2200) }],
+    });
+    await queue.waitForIdle();
+  }
+  const originals = calls.filter((message) => !message.targetEventId);
+  assert.deepEqual(
+    originals.map((message) => message.activity?.updates.map((tool) => tool.toolCallId)),
+    [["one"], ["two"]],
+  );
+  const count = calls.length;
+  metadata.updateTitle("😀".repeat(80));
+  metadata.updateAnswer("\u0001".repeat(180));
+  output.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "one", status: "completed" });
+  await queue.waitForIdle();
+  assert.equal(calls.length, count + 1);
+  assert.equal(calls.at(-1)?.targetEventId, "$event-1");
+  assert.equal(calls.at(-1)?.snapshot, metadata.current);
+  assert.equal(calls.at(-1)?.activity?.updates[0]?.status, "completed");
+  assert.ok(calls.every((message) => matrixHtmlEditContentBytes({ ...routing, ...message }) <= maxMatrixMessageBytes));
+});
 
 void test("leading blank or control-only thoughts reserve no card entry or timer and do not reduce tool capacity", async () => {
   const f = createFixture(2);
@@ -133,6 +189,41 @@ void test("pending thought prevents card finish when its last tool ends", async 
   const final = [...f.calls].reverse().find((call) => call.kind === "activity")!;
   assert.match(final.body, /pending thought.*completed.*final output/su);
   assert.ok(final.targetEventId);
+});
+
+void test("grouped snapshots keep anonymous IDs across invisible patches, collapse and late completion", async () => {
+  const f = createFixture(20, { threadRootEventId: "$root" });
+  f.tool("first");
+  f.output.accept({ sessionId: "session", kind: "tool_call", title: "anonymous", status: "completed" });
+  await f.queue.waitForIdle();
+  const before = f.calls.at(-1)!.activity!;
+  const anonymous = before.updates[1]!.toolCallId;
+  assert.ok(anonymous && anonymous !== "first");
+  f.output.accept({
+    sessionId: "session",
+    kind: "tool_call_update",
+    toolCallId: "first",
+    locations: [{ path: "file", line: 2 }],
+  });
+  f.clock.advanceBy(100);
+  await f.queue.waitForIdle();
+  const changed = f.calls.at(-1)!;
+  assert.deepEqual(changed.activity?.updates[0]?.locations, [{ path: "file", line: 2 }]);
+  assert.equal(before.updates[0]!.locations, undefined);
+  f.text("a", "reply");
+  f.tool("another");
+  await f.queue.waitForIdle();
+  f.terminal("first");
+  await f.queue.waitForIdle();
+  const latest = f.calls.at(-1)!;
+  assert.equal(latest.targetEventId, "$event-1");
+  assert.match(latest.formattedBody, /Past agent events/);
+  assert.deepEqual(
+    latest.activity?.updates.map((update) => update.toolCallId),
+    ["first", anonymous],
+  );
+  assert.equal(latest.activity?.updates[0]?.status, "completed");
+  assert.equal(f.calls.find((call) => call.kind === "text")?.activity, undefined);
 });
 
 void test("parallel old cards receive final updates and expanded/collapse barriers survive blocked sends", async () => {

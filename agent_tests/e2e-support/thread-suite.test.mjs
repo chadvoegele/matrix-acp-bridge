@@ -96,6 +96,7 @@ test("relocated plaintext scenario retains restart/reset isolation assertions", 
   for (const assertion of [
     "restart eagerly loaded thread sessions",
     "restart did not lazily load only the requested thread",
+    "no-load restart reused an old ACP session",
     "resetting the first thread changed the second thread's session",
     "thread reset reused its previous ACP session",
     "unknown thread loaded an ACP session",

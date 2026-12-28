@@ -5,8 +5,11 @@ import { EventStatus } from "matrix-js-sdk/lib/models/event-status.js";
 import { classifyCryptoFailure, SAS_VERIFICATION_METHOD } from "./crypto-runtime.js";
 import { systemClock } from "./clock.js";
 import type { Clock } from "./clock.js";
+import { BridgeDiscovery, powerLevels, type RoomStateEvent } from "./bridge-discovery.js";
 import { RateLimitedDiagnosticSink } from "./diagnostics.js";
 import { isValidMatrixEventId } from "./matrix-validation.js";
+import { MatrixThreadHistory, type ThreadHistoryClient } from "./matrix-thread-history.js";
+import type { ConversationMetadataSnapshot } from "./conversation-metadata.js";
 import {
   configureNodeIndexedDb as configureNodeIndexedDatabase,
   flushNodeIndexedDb as flushNodeIndexedDatabase,
@@ -46,10 +49,9 @@ export type MatrixEventId = string;
 
 export type MatrixDeviceId = string;
 
-export interface MatrixHtmlMessage extends MatrixOutputRouting {
+export interface MatrixHtmlMessage extends MatrixOutputRouting, MatrixHtmlBody {
   readonly roomId: MatrixRoomId;
   readonly transactionId: string;
-  readonly body: string;
   readonly formattedBody: MatrixSafeHtml;
   /** When present, send an m.replace edit of this event. */
   readonly targetEventId?: MatrixEventId;
@@ -211,6 +213,11 @@ export interface MatrixBridgeAdapter {
   sendMessage(part: RenderedMatrixPart): Promise<void>;
   /** Sends safe HTML text or an edit; returns the event ID to use for later edits. */
   sendHtmlMessage?(message: MatrixHtmlMessage): Promise<MatrixEventId>;
+  /** Resolves empty only for complete history; rejects if recovery is inconclusive. */
+  recoverThreadMetadata?(
+    roomId: MatrixRoomId,
+    rootId: MatrixEventId,
+  ): Promise<ConversationMetadataSnapshot | undefined>;
   /** Send typing state for an active ACP turn. */
   sendTyping?(roomId: MatrixRoomId, isTyping: boolean, timeoutMs: number): Promise<void>;
   /** Sends the unthreaded `m.read` receipt for the supplied event. */
@@ -297,6 +304,7 @@ export interface MatrixSdkEventLike {
 }
 
 export interface MatrixSdkRoomLike {
+  readonly currentState?: { getStateEvents(type: string, key: string): unknown };
   readonly roomId?: string;
   getMyMembership(): string | undefined;
   hasEncryptionStateEvent(): boolean;
@@ -306,6 +314,7 @@ export interface MatrixSdkRoomLike {
 type SdkListener = (...args: unknown[]) => void;
 
 export interface MatrixSdkClientLike {
+  readonly threadHistory?: ThreadHistoryClient | undefined;
   on(event: string, listener: SdkListener): unknown;
   off?(event: string, listener: SdkListener): unknown;
   removeListener?(event: string, listener: SdkListener): unknown;
@@ -328,14 +337,10 @@ export interface MatrixSdkClientLike {
       }
     | undefined;
   getRoom(roomId: string): MatrixSdkRoomLike | null | undefined;
+  getRooms?(): readonly MatrixSdkRoomLike[];
+  sendStateEvent?(roomId: string, type: string, content: Record<string, unknown>, stateKey: string): Promise<unknown>;
   getJoinedRooms?(): Promise<{ readonly joined_rooms: readonly string[] }>;
-  roomState?(roomId: string): Promise<
-    readonly {
-      readonly type?: string;
-      readonly content?: unknown;
-      readonly state_key?: string;
-    }[]
-  >;
+  roomState?(roomId: string): Promise<readonly RoomStateEvent[]>;
   sendTyping?(roomId: string, isTyping: boolean, timeoutMs: number): Promise<unknown>;
   sendReadReceipt?(event: unknown, receiptType?: string, unthreaded?: boolean): Promise<unknown>;
   sendReadReceiptById?(roomId: string, eventId: string): Promise<unknown>;
@@ -1108,6 +1113,17 @@ function defaultClientFactory(options: MatrixClientCreateOptions): MatrixSdkClie
     getRoom(roomId) {
       return client?.getRoom(roomId);
     },
+    getRooms() {
+      return client?.getRooms?.() ?? [];
+    },
+    get threadHistory() {
+      return sdkClient;
+    },
+    async sendStateEvent(roomId, type, content, stateKey) {
+      const loaded = await load();
+      if (!loaded.sendStateEvent) throw new Error("Matrix state publication unavailable");
+      return loaded.sendStateEvent(roomId, type, content, stateKey);
+    },
     getJoinedRooms() {
       return load().then((loaded) => loaded.getJoinedRooms?.() ?? { joined_rooms: [] });
     },
@@ -1212,6 +1228,10 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
 
   #intakeStopped = false;
 
+  #discovery?: BridgeDiscovery;
+
+  readonly #history: MatrixThreadHistory;
+
   #intakeEnabled = true;
 
   #prepared = false;
@@ -1286,6 +1306,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
         ? options.diagnostics
         : new RateLimitedDiagnosticSink(options.diagnostics);
     this.#clock = options.clock ?? systemClock;
+    this.#history = new MatrixThreadHistory(this.#config, this.#clock);
     const factory = options.clientFactory ?? defaultClientFactory;
     this.#client =
       options.client ??
@@ -1463,6 +1484,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
   }
 
   stopIntake(): void {
+    this.#discovery?.stop();
     this.#intakeStopped = true;
     this.#pendingBatchEvents.length = 0;
     this.#encryptedEvents.clear();
@@ -1495,6 +1517,17 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
         : { ...part, body: part.content.body, formattedBody: part.formattedBody };
     const content = this.#outputContent(rendered);
     await this.#sendTextContent(part.roomId, content, part.transactionId);
+  }
+
+  async recoverThreadMetadata(
+    roomId: MatrixRoomId,
+    rootId: MatrixEventId,
+  ): Promise<ConversationMetadataSnapshot | undefined> {
+    const client = this.#client.threadHistory;
+    if (!client || !this.#configuredRooms.has(roomId) || !isValidMatrixEventId(rootId) || this.#intakeStopped) {
+      throw new Error("Thread history unavailable");
+    }
+    return this.#history.recover(client, roomId, rootId);
   }
 
   async sendHtmlMessage(message: MatrixHtmlMessage): Promise<MatrixEventId> {
@@ -1633,7 +1666,8 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       if (this.#intakeStopped || this.#fatalEmitted) {
         throw new MatrixAdapterError("start", "Matrix intake stopped during startup", permanentFailure());
       }
-      await this.validateConfiguredRooms();
+      const roomStates = new Map<string, readonly RoomStateEvent[]>();
+      await this.#validateConfiguredRooms(roomStates);
       if (!this.#pendingBatchReady) {
         throw new MatrixAdapterError(
           "start",
@@ -1645,6 +1679,10 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       this.#resolvePrepared = undefined;
       this.#rejectPrepared = undefined;
       this.#lifecycle = "ready";
+      if (this.#intakeEnabled && !this.#intakeStopped && !this.#fatalEmitted) {
+        this.#discovery = new BridgeDiscovery(this.#client, this.#config, this.#emitDiagnostic.bind(this));
+        this.#discovery.start(roomStates);
+      }
       if (this.#pendingBatchReady) {
         void this.#emitPendingBatch().catch(() => {});
       }
@@ -2451,9 +2489,9 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
     } catch {
       return;
     }
-    if (typeof roomId !== "string" || !this.#configuredRooms.has(roomId)) {
-      return;
-    }
+    if (typeof roomId !== "string") return;
+    if (type === powerLevels) this.#discovery?.retry(roomId);
+    if (!this.#configuredRooms.has(roomId)) return;
     if (type === SDK_EVENT_TYPES.roomEncryption) {
       if (this.#config.encryption === "disabled") {
         this.#emitFatal({
@@ -2512,7 +2550,9 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
     }
   }
 
-  async #validateConfiguredRooms(): Promise<MatrixConfiguredRoomValidation> {
+  async #validateConfiguredRooms(
+    roomStates?: Map<string, readonly RoomStateEvent[]>,
+  ): Promise<MatrixConfiguredRoomValidation> {
     this.#validatedRooms.clear();
     let joinedRooms: ReadonlySet<string> | undefined;
     if (this.#client.getJoinedRooms !== undefined) {
@@ -2558,6 +2598,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       if (this.#client.roomState !== undefined) {
         try {
           const state = await this.#client.roomState(roomId);
+          roomStates?.set(roomId, state);
           encrypted = encrypted || state.some((event) => event.type === SDK_EVENT_TYPES.roomEncryption);
         } catch (error) {
           throw this.#operationError("start", error, "Matrix room validation failed");
@@ -2629,6 +2670,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       return;
     }
     this.#fatalEmitted = true;
+    this.#discovery?.stop();
     this.#intakeStopped = true;
     this.#pendingBatchEvents.length = 0;
     for (const listener of this.#fatalListeners) {

@@ -1,3 +1,5 @@
+import type { ActivitySnapshot } from "./activity-snapshot.js";
+import type { ConversationMetadataSnapshot } from "./conversation-metadata.js";
 import { MATRIX_HTML_FORMAT } from "./matrix-markdown.js";
 import type { ThreadRoutingMetadata } from "./conversation-identity.js";
 import { isValidMatrixEventId } from "./matrix-validation.js";
@@ -5,6 +7,7 @@ import { isValidMatrixEventId } from "./matrix-validation.js";
 export interface MatrixOutputRouting extends ThreadRoutingMetadata {
   /** The thread reply target for m.in_reply_to.event_id; defaults to the root when unavailable. */
   readonly threadInReplyToEventId?: string;
+  readonly snapshot?: ConversationMetadataSnapshot;
 }
 
 export interface MatrixThreadRelation {
@@ -21,6 +24,7 @@ export interface MatrixTextMessageContent {
 }
 
 export interface MatrixHtmlBody {
+  readonly activity?: ActivitySnapshot;
   readonly body: string;
   readonly formattedBody: string;
 }
@@ -51,6 +55,15 @@ export function matrixTextContent(body: string, routing: MatrixOutputRouting = {
   return { msgtype: "m.text", body, ...(relation === undefined ? {} : { "m.relates_to": relation }) };
 }
 
+function buildSessionField(snapshot: ConversationMetadataSnapshot) {
+  return { "me.voegele.acp.session": snapshot };
+}
+
+export function measureSessionField(snapshot: ConversationMetadataSnapshot): number {
+  // In a populated object the separating comma replaces the two outer braces.
+  return Buffer.byteLength(JSON.stringify(buildSessionField(snapshot))) - 1;
+}
+
 /** Build the exact wire content used for both delivery and byte accounting. */
 export function matrixHtmlContent(
   message: MatrixHtmlBody & MatrixOutputRouting,
@@ -60,6 +73,8 @@ export function matrixHtmlContent(
     ...matrixTextContent(message.body, message),
     format: MATRIX_HTML_FORMAT,
     formatted_body: message.formattedBody,
+    ...(message.threadRootEventId && message.activity ? { "me.voegele.acp.activity": message.activity } : {}),
+    ...(message.threadRootEventId && message.snapshot ? buildSessionField(message.snapshot) : {}),
   } as const;
   return targetEventId === undefined
     ? newContent
@@ -75,6 +90,20 @@ export function matrixHtmlContent(
 
 export function matrixHtmlContentBytes(message: MatrixHtmlBody & MatrixOutputRouting, targetEventId?: string): number {
   return Buffer.byteLength(JSON.stringify(matrixHtmlContent(message, targetEventId)), "utf8");
+}
+
+/** Direct replies are packed after enrichment; live edits already have their final body. */
+export function getReplySession(
+  routing: MatrixOutputRouting,
+  limit: number,
+  rendered?: MatrixHtmlBody,
+  targetEventId?: string,
+): Pick<MatrixOutputRouting, "snapshot"> {
+  const { snapshot } = routing;
+  if (!routing.threadRootEventId || !snapshot) return {};
+  const body = rendered ?? { body: "", formattedBody: "<p></p>" };
+  const bytes = matrixHtmlContentBytes({ ...body, ...routing }, targetEventId);
+  return bytes <= limit ? { snapshot } : {};
 }
 
 /** Reserve the edit envelope before its target event ID is known. */

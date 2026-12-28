@@ -1,7 +1,7 @@
 +++
 status = "draft"
 created = 2026-09-30
-last_update = 2026-10-01
+last_update = 2026-12-28
 +++
 
 # Thread-scoped agent sessions
@@ -106,9 +106,10 @@ before its first prompt when the agent supports `session/load`. On restart,
 load the session lazily when its thread next receives work, and suppress ACP
 history replay during loading as in the persistence milestone.
 
-Without `session/load`, old conversation context cannot survive bridge restarts;
-follow-ups in those old threads must receive the unknown-thread error rather
-than silently start a fresh conversation. New top-level messages remain supported.
+Without `session/load`, the bridge must retain known thread identities in allowed
+rooms across restarts and discard ACP session IDs. The next prompt in a known
+thread starts a fresh ACP session. Matrix history can restore public conversation
+metadata only after admission; it must never establish identity or grant access.
 Healthy-transport stale-session errors must retain the existing fresh-session recovery policy,
 but apply only to the affected thread. Protocol or transport failures must not
 be disguised as successful session recovery.
@@ -222,8 +223,8 @@ A downgrade/export tool is not required.
   recovers stale mappings without affecting other threads.
 - Unknown-thread follow-ups, including `/reset`, return the specified error in
   that thread without ACP calls or historical replay.
-- Missing `session/load` support causes old threads to return the unknown-thread
-  error after restart; new top-level messages still create sessions.
+- Without `session/load`, known threads accept follow-ups after restart with a
+  fresh ACP session. Unknown threads remain unknown even with Matrix metadata.
 - Follow-ups after a known thread's reset create a fresh session rather than
   incorrectly returning the unknown-thread error, including after a restart
   between reset and the next prompt when `session/load` is supported.

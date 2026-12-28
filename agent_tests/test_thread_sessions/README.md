@@ -29,8 +29,9 @@ The plaintext scenario creates two independent roots concurrently, verifies
 separate ACP sessions, restarts the bridge, and checks lazy loading of only the
 requested thread. With `loadSession`, it resets one thread, restarts again,
 checks the other thread retains its session, and checks the reset thread gets a
-fresh session. Without `loadSession`, old follow-ups receive the unknown-session
-response. Unknown roots must never create, load, or prompt an ACP session.
+fresh session. Without `loadSession`, a follow-up in a known thread starts a
+fresh ACP session after restart. Unknown roots must never create, load, or
+prompt an ACP session.
 The unknown-root fixture is an existing top-level event sent by the test bridge
 account, which the bridge's self-event filter excludes from session creation.
 This lets the homeserver accept the thread relation while the bridge has no

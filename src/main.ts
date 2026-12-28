@@ -602,7 +602,7 @@ export class DaemonLifecycle {
     });
     await (loadSession
       ? this.#stateStore.pruneSessionMappings(context.config.matrix.allowedRooms)
-      : this.#stateStore.discardSessionMappings());
+      : this.#stateStore.discardSessionMappings(context.config.matrix.allowedRooms));
     const initialized = this.#stateStore.getSnapshot().initialized;
     if (initialized) {
       emitDiagnostic(this.#diagnostics, "info", "completed-event-ledger-loaded");

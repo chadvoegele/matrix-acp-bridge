@@ -6,6 +6,7 @@ import {
   type MatrixOutputPublication,
   type PublicationFailure,
 } from "./conversation-publication.js";
+import { ConversationMetadata } from "./conversation-metadata.js";
 import { matrixHtmlContentBytes } from "./matrix-message-content.js";
 import { matrixHtml, type MatrixSafeHtml } from "./matrix-html.js";
 import { MatrixDelivery } from "./matrix-delivery.js";
@@ -58,6 +59,57 @@ function createFixture(maximumPending = 10) {
     },
   };
 }
+
+void test("metadata coalesces with live edits racing a refresh", async () => {
+  const sending = createGate();
+  const releaseSend = createGate();
+  const metadata = new ConversationMetadata();
+  metadata.startTurn("Root");
+  const calls: MatrixOutputPublication[] = [];
+  const queue = new ConversationPublication({
+    maximumPending: 4,
+    maxMatrixMessageBytes: 4096,
+    metadata,
+    routing: { threadRootEventId: "$root" },
+    onFailure: (reason) => assert.fail(reason),
+    publish: async (_, message) => {
+      calls.push(message);
+      if (message.body === "new" && calls.length === 2) {
+        sending.release();
+        await releaseSend.promise;
+      }
+      return calls.length === 1 ? "$original" : "$edit";
+    },
+  });
+  queue.messages.flush("a", [createPart("old")]);
+  await queue.waitForIdle();
+  queue.updateTitle("First");
+  queue.updateAnswer("new");
+  queue.messages.flush("a", [createPart("new")]);
+  await sending.promise;
+  queue.updateTitle("Late");
+  queue.updateTitle("Late");
+  metadata.finishTurn("new");
+  releaseSend.release();
+  await queue.waitForIdle();
+  assert.deepEqual(
+    calls.map(({ body, targetEventId, snapshot }) => [body, targetEventId, snapshot?.revision]),
+    [
+      ["old", undefined, 1],
+      ["new", "$original", 3],
+      ["new", "$original", 5],
+    ],
+  );
+  assert.equal(calls.at(-1)?.snapshot?.summary, "Answer: new");
+  assert.equal(calls.at(-1)?.snapshot?.title, "Late");
+  assert.equal(calls.at(-1)?.snapshot?.status, "idle");
+  queue.shed();
+  await queue.waitForIdle();
+  assert.equal(calls.at(-1)?.snapshot, undefined);
+  queue.stop();
+  metadata.updateTitle("Detached");
+  assert.equal(queue.pendingCount, 0);
+});
 
 void test("publication bounds must be positive safe integers", { timeout: 1000 }, () => {
   for (const value of [0, -1, 1.5, Number.NaN, Number.POSITIVE_INFINITY, Number.MAX_SAFE_INTEGER + 1]) {

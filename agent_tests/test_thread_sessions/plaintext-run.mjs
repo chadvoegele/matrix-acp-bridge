@@ -56,13 +56,9 @@ try {
   pair = await startPair();
   assert.equal(monitor.loadedSessions.length, loadsBeforeRestart, "restart eagerly loaded thread sessions");
   const followupPrompt = `Reply with exactly: THREAD_FOLLOWUP_${marker}`;
-  const followupExpected = monitor.loadSupported
-    ? `THREAD_FOLLOWUP_${marker}`
-    : "Unknown thread agent session. Please start a new thread.";
-  const beforeFollowup = promptSessions.size;
-  await exchange(followupPrompt, followupExpected, { threadRootEventId: rootOne.promptEventId });
+  await exchange(followupPrompt, `THREAD_FOLLOWUP_${marker}`, { threadRootEventId: rootOne.promptEventId });
+  await waitFor(() => promptSessions.has(followupPrompt), "restarted thread prompt", 30_000, pair);
   if (monitor.loadSupported) {
-    await waitFor(() => promptSessions.has(followupPrompt), "lazy loaded thread prompt", 30_000, pair);
     assert.equal(
       promptSessions.get(followupPrompt),
       promptSessions.get(rootOnePrompt),
@@ -74,7 +70,12 @@ try {
       "restart did not lazily load only the requested thread",
     );
   } else {
-    assert.equal(promptSessions.size, beforeFollowup, "no-load restart forwarded an old thread to ACP");
+    assert.equal(monitor.loadedSessions.length, loadsBeforeRestart, "restart attempted an unsupported load");
+    assert.notEqual(
+      promptSessions.get(followupPrompt),
+      promptSessions.get(rootOnePrompt),
+      "no-load restart reused an old ACP session",
+    );
   }
 
   if (monitor.loadSupported) {

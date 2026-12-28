@@ -1,9 +1,15 @@
 import { systemClock, type Clock } from "./clock.js";
+import {
+  reserveSessionBytes,
+  type ConversationMetadataSnapshot,
+  type ConversationMetadata,
+} from "./conversation-metadata.js";
 import type { MatrixEventId } from "./matrix-client.js";
 import { matrixHtml } from "./matrix-html.js";
 import {
   matrixHtmlContentBytes,
   matrixHtmlEditContentBytes,
+  getReplySession,
   type MatrixHtmlBody,
   type MatrixOutputRouting,
 } from "./matrix-message-content.js";
@@ -33,6 +39,7 @@ interface Publication {
 }
 
 export interface MatrixOutputPublication extends MatrixHtmlBody {
+  readonly snapshot?: ConversationMetadataSnapshot;
   readonly id: string;
   readonly partIndex: number;
   readonly targetEventId?: MatrixEventId;
@@ -42,6 +49,7 @@ interface ConversationPublicationOptions {
   readonly maximumPending: number;
   readonly maxMatrixMessageBytes: number;
   readonly routing?: MatrixOutputRouting;
+  readonly metadata?: ConversationMetadata;
   readonly publish: (emitter: Emitter, publication: MatrixOutputPublication) => Promise<MatrixEventId | undefined>;
   readonly onFailure: (reason: PublicationFailure) => void;
   readonly clock?: Clock;
@@ -61,6 +69,16 @@ export class ConversationPublication {
 
   #active: LiveOutput | undefined;
 
+  #latest: { emitter: Emitter; message: MatrixOutputPublication } | undefined;
+
+  #publishedSnapshot: ConversationMetadataSnapshot | undefined;
+
+  #refresh = false;
+
+  readonly measureEdit: (part: MatrixHtmlBody) => number;
+
+  readonly threaded: boolean;
+
   #episode: { recoveredAt: number | undefined; dropped: number; notified: boolean } | undefined;
 
   readonly #stopListeners = new Set<() => void>();
@@ -77,6 +95,25 @@ export class ConversationPublication {
     this.#options = options;
     this.messages = this.#bind("text");
     this.cards = this.#bind("activity");
+    this.threaded = options.routing?.threadRootEventId !== undefined;
+    const reserve = reserveSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes);
+    this.measureEdit = (part) => reserve + matrixHtmlEditContentBytes({ ...part, ...options.routing });
+    if (options.metadata) {
+      this.onStop(
+        options.metadata.onChange(() => {
+          this.#refresh = true;
+          this.#start();
+        }),
+      );
+    }
+  }
+
+  updateAnswer(text: string): void {
+    this.#options.metadata?.updateAnswer(text);
+  }
+
+  updateTitle(title: string): void {
+    this.#options.metadata?.updateTitle(title);
   }
 
   get pendingCount(): number {
@@ -196,7 +233,8 @@ export class ConversationPublication {
         this.fail("delivery");
       } finally {
         this.#running = undefined;
-        if (!this.#stopped && (this.#pending.length > 0 || this.#episode?.notified === false)) this.#start();
+        if (!this.#stopped && (this.#refresh || this.#pending.length > 0 || this.#episode?.notified === false))
+          this.#start();
       }
     });
   }
@@ -205,10 +243,18 @@ export class ConversationPublication {
     while (!this.#stopped) {
       const publication = this.#pending.shift();
       if (publication === undefined) {
+        if (this.#refresh) {
+          this.#refresh = false;
+          const latest = this.#latest;
+          if (latest && this.#publishedSnapshot !== this.#options.metadata?.current) {
+            await this.#publish(latest.emitter, latest.message);
+          }
+          continue;
+        }
         const episode = this.#episode;
         if (episode === undefined || episode.notified) return;
         episode.notified = true;
-        await this.#deliver(this.#createCapacityNotice());
+        await this.#publishCapacityNotice();
         continue;
       }
       this.#active = publication.state;
@@ -218,17 +264,16 @@ export class ConversationPublication {
     }
   }
 
-  #createCapacityNotice(): Publication {
+  async #publishCapacityNotice(): Promise<void> {
     const notice = "Agent output exceeded capacity. Dropping messages to Matrix until capacity is available.";
-    return {
-      emitter: "text",
-      id: "capacity-notice",
-      initial: false,
-      state: { parts: [], finishing: true },
-      parts: renderMatrixTextChunks(notice, this.#options.maxMatrixMessageBytes, (part) =>
-        matrixHtmlEditContentBytes({ ...part, ...this.#options.routing }),
-      ),
-    };
+    const parts = renderMatrixTextChunks(notice, this.#options.maxMatrixMessageBytes, (part) =>
+      matrixHtmlEditContentBytes({ ...part, ...this.#options.routing }),
+    );
+    for (const [partIndex, part] of parts.entries()) {
+      if (this.#stopped) return;
+      const eventId = await this.#options.publish("text", { ...part, id: "capacity-notice", partIndex });
+      if (!eventId) throw new Error("capacity notice publication failed");
+    }
   }
 
   #reportRecovery(): void {
@@ -243,6 +288,25 @@ export class ConversationPublication {
     this.#options.onCapacity?.("recovered", this.#episode.dropped, this.#options.maximumPending);
   }
 
+  async #publish(emitter: Emitter, message: MatrixOutputPublication): Promise<MatrixEventId | undefined> {
+    const { metadata } = this.#options;
+    if (!metadata) return this.#options.publish(emitter, message);
+    const snapshot = metadata.current;
+    const fields = getReplySession(
+      { ...this.#options.routing, ...(snapshot ? { snapshot } : {}) },
+      this.#options.maxMatrixMessageBytes,
+      message,
+      message.targetEventId,
+    );
+    if (!fields.snapshot && message === this.#latest?.message) return;
+    const eventId = await this.#options.publish(emitter, { ...message, ...fields });
+    if (eventId && fields.snapshot) this.#publishedSnapshot = fields.snapshot;
+    if (eventId && (!message.targetEventId || message.targetEventId === this.#latest?.message.targetEventId)) {
+      this.#latest = { emitter, message: { ...message, targetEventId: message.targetEventId ?? eventId } };
+    }
+    return eventId;
+  }
+
   async #deliver({ emitter, id, state, parts }: Publication): Promise<void> {
     const routing = this.#options.routing ?? {};
     const count = Math.max(parts.length, state.parts.length);
@@ -251,11 +315,15 @@ export class ConversationPublication {
       const rendered = parts[index] ?? { body: "", formattedBody: matrixHtml`<p></p>` };
       const previous = state.parts[index];
       if (previous === undefined && rendered.body.length === 0) continue;
-      if (previous?.rendered.body === rendered.body && previous.rendered.formattedBody === rendered.formattedBody)
+      if (
+        previous?.rendered.body === rendered.body &&
+        previous.rendered.formattedBody === rendered.formattedBody &&
+        JSON.stringify(previous.rendered.activity) === JSON.stringify(rendered.activity)
+      )
         continue;
       if (matrixHtmlContentBytes({ ...rendered, ...routing }, previous?.eventId) > this.#options.maxMatrixMessageBytes)
         throw new RangeError("output exceeds Matrix event size");
-      const eventId = await this.#options.publish(emitter, {
+      const eventId = await this.#publish(emitter, {
         ...rendered,
         id,
         partIndex: index,

@@ -63,7 +63,7 @@ export interface BridgeStateStore {
   setSessionMapping(roomId: MatrixRoomId, sessionId: AcpSessionId): Promise<boolean>;
   removeSessionMapping(roomId: MatrixRoomId): Promise<boolean>;
   pruneSessionMappings(allowedRooms: readonly MatrixRoomId[]): Promise<readonly MatrixRoomId[]>;
-  discardSessionMappings(): Promise<boolean>;
+  discardSessionMappings(allowedRooms?: readonly MatrixRoomId[]): Promise<boolean>;
   /** Wait for all mutations already accepted by this process to settle. */
   flush?(): Promise<void>;
 }
@@ -494,15 +494,25 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
     });
   }
 
-  async discardSessionMappings(): Promise<boolean> {
+  async discardSessionMappings(allowedRooms?: readonly MatrixRoomId[]): Promise<boolean> {
+    const retain = (record: ThreadConversationRecord) =>
+      allowedRooms === undefined || allowedRooms.includes(record.roomId);
     return this.#enqueue(async () => {
       const current = this.#state;
-      if (current === undefined || (current.sessions.size === 0 && current.threads.size === 0)) {
+      if (
+        current === undefined ||
+        (current.sessions.size === 0 &&
+          [...current.threads.values()].every((record) => retain(record) && !record.sessionId))
+      ) {
         return false;
       }
       const next: InternalState = {
         initialized: current.initialized,
-        threads: new Map(),
+        threads: new Map(
+          [...current.threads]
+            .filter(([, record]) => retain(record))
+            .map(([key, { sessionId: _sessionId, ...record }]) => [key, record]),
+        ),
         sessions: new Map(),
         completedEventIds: cloneCompletedEventIds(current.completedEventIds),
       };

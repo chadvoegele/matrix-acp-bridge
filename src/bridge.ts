@@ -3,6 +3,7 @@ import { MatrixDelivery, type DeliveryOptions } from "./matrix-delivery.js";
 import { PromptPermits } from "./prompt-permits.js";
 import { createCancellationController } from "./cancellation.js";
 import { randomUUID } from "node:crypto";
+import { createRejectedSnapshot, ConversationMetadata, reserveSessionBytes } from "./conversation-metadata.js";
 import { SessionOutput } from "./session-output.js";
 import { ConversationPublication } from "./conversation-publication.js";
 import type { MatrixSafeHtml } from "./matrix-html.js";
@@ -10,7 +11,7 @@ import { systemClock, clampTimerMilliseconds } from "./clock.js";
 import type { CancellationController, Unsubscribe } from "./cancellation.js";
 import type { Clock, TimerHandle } from "./clock.js";
 import type { DiagnosticFields, DiagnosticSink, FatalError, FatalErrorListener } from "./diagnostics.js";
-import type { BridgeConfig } from "./config.js";
+import { DEFAULT_LIMITS, type BridgeConfig } from "./config.js";
 import { selectMessageDelivery, type MessageDeliveryProvenance } from "./message-delivery.js";
 import { isRecord } from "./object-validation.js";
 import {
@@ -27,12 +28,7 @@ import { InMemorySessionStore } from "./session-store.js";
 import type { MatrixOutputRouting } from "./matrix-message-content.js";
 import type { SessionStore } from "./session-store.js";
 import type { AcpClient, AcpOutcome, AcpSession, AcpSessionId, AcpUpdate } from "./acp-client.js";
-import {
-  renderMatrixResponse,
-  type MatrixResponseDescriptor,
-  type RenderableResponse,
-  type RenderedMatrixPart,
-} from "./response-rendering.js";
+import { renderMatrixResponse, type RenderableResponse } from "./response-rendering.js";
 import type { BridgeStateStore } from "./bridge-state.js";
 import type { InboundMatrixEvent, MatrixBridgeAdapter, MatrixEventId, MatrixRoomId } from "./matrix-client.js";
 
@@ -88,6 +84,7 @@ export interface BridgeSnapshot {
 
 interface MessageOperation {
   readonly kind: "message";
+  readonly newThread: boolean;
   readonly payload: string;
   readonly deliveryProvenance: MessageDeliveryProvenance;
   delivery: "prompt" | "steer";
@@ -113,6 +110,7 @@ interface RoomState {
 }
 
 interface ConversationState {
+  metadata?: ConversationMetadata;
   readonly identity: ConversationIdentity;
   readonly room: RoomState;
   readonly waiting: MutableQueueEntry[];
@@ -378,7 +376,13 @@ export class BridgeCoordinator {
       throw new TypeError("BridgeCoordinator requires ACP and Matrix adapters");
     }
 
-    this.#config = options.config;
+    const { matrix: matrixConfig, limits } = options.config;
+    // Leave room for Megolm, base64 and the signed event even with a larger operator limit.
+    const maxMatrixMessageBytes =
+      matrixConfig.encryption === "required"
+        ? Math.min(limits.maxMatrixMessageBytes, DEFAULT_LIMITS.maxMatrixMessageBytes)
+        : limits.maxMatrixMessageBytes;
+    this.#config = { ...options.config, limits: { ...limits, maxMatrixMessageBytes } };
     this.#acp = acp;
     this.#matrix = matrix;
     this.#clock = options.clock ?? systemClock;
@@ -698,7 +702,12 @@ export class BridgeCoordinator {
     if (admission.kind === "oversized") {
       if (!(await this.#completeTerminal(terminalCompletion))) return;
       this.#receipt(event);
-      await this.#deliverDescriptor(roomId, eventId, { kind: "oversized" }, routing);
+      const rejectedRoot = identity.kind === "thread" && inboundRouting.threadRootEventId === undefined;
+      const reply =
+        rejectedRoot && typeof event.content.body === "string"
+          ? { ...routing, snapshot: createRejectedSnapshot(event.content.body, admission.response.text) }
+          : routing;
+      await this.#deliverDescriptor(roomId, eventId, { kind: "oversized" }, reply);
       return;
     }
     const normalized = admission.event;
@@ -758,6 +767,7 @@ export class BridgeCoordinator {
         ? { kind: "reset" }
         : {
             kind: "message",
+            newThread: !known,
             delivery: selection.kind,
             payload: selection.payload,
             deliveryProvenance: selection.provenance,
@@ -795,7 +805,7 @@ export class BridgeCoordinator {
     return (
       this.#rooms.get(identity.roomId)?.conversations.has(conversationKey(identity)) === true ||
       this.#sessionStore.getConversationRecord(identity) !== undefined ||
-      (this.#loadSession && this.#stateStore?.getConversationRecord(identity) !== undefined)
+      this.#stateStore?.getConversationRecord(identity) !== undefined
     );
   }
 
@@ -1080,124 +1090,126 @@ export class BridgeCoordinator {
         return;
       }
 
-      if (run.entry.kind === "reset") {
-        try {
-          // Commit the durable deletion before changing the live view.  A
-          // failed replacement is fatal, and must not make the coordinator
-          // look reset while the persisted mapping is still usable.
-          if (!(await this.#prepareSessionState())) return;
-          if (this.#loadSession) await this.#stateStore?.resetConversation(run.conversation.identity);
-          this.#sessionStore.resetConversation(run.conversation.identity);
-          if (run.conversation.sessionId !== undefined) {
-            this.#retireSessionRendering(run.conversation.sessionId);
-          }
-          run.conversation.sessionId = undefined;
-        } catch {
-          this.#triggerFatal({
-            code: "state",
-            message: "Private bridge state failure",
-          });
-          return;
+      if (!(await this.#prepareSessionState())) return;
+      const { conversation, entry } = run;
+      if (entry.kind === "reset") {
+        await this.#resetConversation(run);
+        return;
+      }
+      await this.#startThreadTurn(conversation, entry);
+      if (this.#stopping || this.#fatal) return;
+      const { metadata } = conversation;
+      let resolution: SessionResolution;
+      let response: RenderableResponse | undefined;
+      try {
+        resolution = await this.#sessionForConversation(conversation);
+        if (resolution.session) response = await this.#promptConversation(run, resolution.session, entry.payload);
+        else if (resolution.methodFailure) response = { kind: "error" };
+      } finally {
+        if (metadata) {
+          const output = conversation.sessionId
+            ? this.#renderingBySession.get(conversation.sessionId)?.output
+            : undefined;
+          metadata.finishTurn(output?.pendingAnswer);
         }
-        this.#diagnostic("info", "room-context-reset", {
-          roomId: run.room.roomId,
-        });
-        const resetParts = renderMatrixResponse({
-          roomId: run.room.roomId,
-          inboundEventId: run.entry.event.eventId,
-          ...routingForEvent(run.entry.event),
-          outcome: { kind: "reset" },
-          maxOutputBytes: this.#config.limits.maxOutputBytes,
-          maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
-        });
-        if (!(await this.#completeTerminal(run.entry.terminalCompletion))) {
-          return;
-        }
-        await this.#deliverParts(run.room, resetParts, { retry: true });
+      }
+      if (
+        resolution.creationFailure &&
+        (resolution.failureCode === "acp_transport" || resolution.failureCode === "acp_protocol")
+      ) {
+        await this.#sessionCreationFailure(run, resolution.failureCode);
         return;
       }
-
-      const resolution = await this.#sessionForConversation(run.conversation);
-      if (resolution.session === undefined) {
-        if (resolution.methodFailure === true) {
-          if (!(await this.#completeTerminal(run.entry.terminalCompletion))) return;
-          await this.#deliverDescriptor(
-            run.room.roomId,
-            run.entry.event.eventId,
-            { kind: "error" },
-            routingForEvent(run.entry.event),
-          );
-          return;
-        }
-        if (
-          resolution.creationFailure === true &&
-          (resolution.failureCode === "acp_transport" || resolution.failureCode === "acp_protocol")
-        ) {
-          await this.#sessionCreationFailure(run, resolution.failureCode);
-        }
-        return;
-      }
-      const session = resolution.session;
-      if (this.#stopping || this.#fatal !== undefined) {
-        return;
-      }
-
-      this.#ensureSessionRendering(run.conversation, session.sessionId, run.entry.event);
-      const releasePermit = await this.#semaphore.acquire();
-      if (releasePermit === undefined || this.#stopping || this.#fatal !== undefined) {
-        releasePermit?.();
-        return;
-      }
-
-      const controller = createCancellationController();
-      run.sessionId = session.sessionId;
-      run.controller = controller;
-
-      this.#startTyping(run);
-      const prompt = await this.#awaitPrompt(run, controller, releasePermit, run.entry.payload);
-      if (prompt.graceExpired || this.#stopping || this.#fatal !== undefined) {
-        return;
-      }
-      const rawOutcome = prompt.outcome;
-      if (rawOutcome === undefined) {
-        this.#triggerFatal({
-          code: "acp_transport",
-          message: "ACP prompt failed",
-        });
-        return;
-      }
-      const outcome = normalizeStopReason(rawOutcome);
-      if (isFatalAcpOutcome(outcome)) {
-        this.#triggerFatal({
-          code: outcome.kind === "protocol_error" ? "acp_protocol" : "acp_transport",
-          message: "ACP prompt failed",
-        });
-        return;
-      }
-
-      const response: RenderableResponse = prompt.timedOut ? { kind: "timeout" } : outcome;
-      if (!prompt.timedOut && outcome.kind === "turn" && outcome.stopReason === "end_turn") {
-        this.#stopTyping(run);
-        await this.#completeTerminal(run.entry.terminalCompletion);
-        return;
-      }
-      const parts = renderMatrixResponse({
-        roomId: run.room.roomId,
-        inboundEventId: run.entry.event.eventId,
-        ...routingForEvent(run.entry.event),
-        outcome: response,
-        maxOutputBytes: this.#config.limits.maxOutputBytes,
-        maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
-      });
+      if (!response) return;
       this.#stopTyping(run);
-      if (!(await this.#completeTerminal(run.entry.terminalCompletion))) {
-        return;
-      }
-      await this.#deliverParts(run.room, parts, { retry: true });
+      if (!(await this.#completeTerminal(entry.terminalCompletion))) return;
+      if (response.kind === "turn" && response.stopReason === "end_turn") return;
+      await this.#deliverRunResponse(run, response);
     } finally {
       void this.#stopTyping(run);
       this.#finishRun(run);
     }
+  }
+
+  async #startThreadTurn(conversation: ConversationState, { event, newThread }: MessageQueueEntry): Promise<void> {
+    const { identity } = conversation;
+    if (identity.kind !== "thread") return;
+    conversation.metadata ??= new ConversationMetadata(
+      reserveSessionBytes(routingForEvent(event), this.#config.limits.maxMatrixMessageBytes),
+    );
+    const { metadata } = conversation;
+    if (metadata.current || newThread) {
+      metadata.startTurn(event.body);
+      return;
+    }
+    if (!this.#matrix.recoverThreadMetadata) return;
+    let previous;
+    try {
+      previous = await this.#matrix.recoverThreadMetadata(identity.roomId, identity.threadRootEventId);
+    } catch {
+      // Leave metadata cold. Chat continues without a potentially stale revision; retry next turn.
+      this.#diagnostic("warn", "thread-history-unavailable", { roomId: identity.roomId });
+      return;
+    }
+    metadata.startTurn(event.body, previous);
+  }
+
+  async #resetConversation({ conversation, entry, room }: ActiveRun): Promise<void> {
+    try {
+      // Commit the durable reset before changing the live view.
+      if (this.#loadSession) await this.#stateStore?.resetConversation(conversation.identity);
+      this.#sessionStore.resetConversation(conversation.identity);
+      if (conversation.sessionId !== undefined) this.#retireSessionRendering(conversation.sessionId);
+      conversation.sessionId = undefined;
+    } catch {
+      this.#triggerFatal({ code: "state", message: "Private bridge state failure" });
+      return;
+    }
+    this.#diagnostic("info", "room-context-reset", { roomId: room.roomId });
+    if (!(await this.#completeTerminal(entry.terminalCompletion))) return;
+    await this.#deliverDescriptor(room.roomId, entry.event.eventId, { kind: "reset" }, routingForEvent(entry.event));
+  }
+
+  async #promptConversation(
+    run: ActiveRun,
+    session: AcpSession,
+    payload: string,
+  ): Promise<RenderableResponse | undefined> {
+    if (this.#stopping || this.#fatal !== undefined) return;
+    this.#ensureSessionRendering(run.conversation, session.sessionId, run.entry.event);
+    const releasePermit = await this.#semaphore.acquire();
+    if (releasePermit === undefined || this.#stopping || this.#fatal !== undefined) {
+      releasePermit?.();
+      return;
+    }
+
+    const controller = createCancellationController();
+    run.sessionId = session.sessionId;
+    run.controller = controller;
+
+    this.#startTyping(run);
+    const prompt = await this.#awaitPrompt(run, controller, releasePermit, payload);
+    if (prompt.graceExpired || this.#stopping || this.#fatal !== undefined) {
+      return;
+    }
+    const rawOutcome = prompt.outcome;
+    if (rawOutcome === undefined) {
+      this.#triggerFatal({
+        code: "acp_transport",
+        message: "ACP prompt failed",
+      });
+      return;
+    }
+    const outcome = normalizeStopReason(rawOutcome);
+    if (isFatalAcpOutcome(outcome)) {
+      this.#triggerFatal({
+        code: outcome.kind === "protocol_error" ? "acp_protocol" : "acp_transport",
+        message: "ACP prompt failed",
+      });
+      return;
+    }
+
+    return prompt.timedOut ? { kind: "timeout" } : outcome;
   }
 
   #ensureSessionRendering(
@@ -1212,7 +1224,9 @@ export class BridgeCoordinator {
     const generation = randomUUID();
     const cancellation = createCancellationController();
     let revision = 0;
+    const { metadata } = conversation;
     const queue = new ConversationPublication({
+      ...(metadata ? { metadata } : {}),
       maximumPending:
         this.#config.limits.maxActivityEventsPerMessage + this.#config.limits.maxQueuedTurnsPerConversation,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
@@ -1221,7 +1235,7 @@ export class BridgeCoordinator {
       clock: this.#clock,
       onCapacity: (phase, dropped, maximumPending) =>
         this.#diagnostic("warn", `agent-output-${phase}`, { dropped, maximumPending }),
-      publish: async (kind, rendered) => {
+      publish: async (kind, { id: _id, partIndex: _partIndex, ...rendered }) => {
         if (this.#renderingBySession.get(sessionId)?.queue !== queue || conversation.sessionId !== sessionId) return;
         this.#outboundOperations += 1;
         try {
@@ -1230,9 +1244,8 @@ export class BridgeCoordinator {
               ...routing,
               roomId: conversation.identity.roomId,
               transactionId: `matrix-acp-${kind}-${generation}-${revision++}`,
-              body: rendered.body,
+              ...rendered,
               formattedBody: rendered.formattedBody as MatrixSafeHtml,
-              ...(rendered.targetEventId === undefined ? {} : { targetEventId: rendered.targetEventId }),
             },
             cancellation.signal,
           );
@@ -1252,7 +1265,6 @@ export class BridgeCoordinator {
       maxRetainedEvents:
         this.#config.limits.maxActivityEventsPerMessage * (this.#config.limits.maxQueuedTurnsPerConversation + 1),
       queue,
-      routing,
       clock: this.#clock,
       onAbandoned: (reason) => this.#reportRenderingAbandoned("activity", reason),
     });
@@ -1274,9 +1286,6 @@ export class BridgeCoordinator {
   }
 
   async #sessionForConversation(conversation: ConversationState): Promise<SessionResolution> {
-    if (!(await this.#prepareSessionState())) {
-      return { failureCode: "state" };
-    }
     if (conversation.sessionId !== undefined) {
       return { session: { sessionId: conversation.sessionId } };
     }
@@ -1367,19 +1376,19 @@ export class BridgeCoordinator {
         }
       }
     }
-    try {
-      if (
-        this.#loadSession &&
-        conversation.identity.kind === "thread" &&
-        this.#stateStore?.getConversationRecord(conversation.identity) === undefined
-      ) {
-        try {
-          await this.#stateStore?.setConversationRecord(conversation.identity);
-        } catch {
-          this.#triggerFatal({ code: "state", message: "Private bridge state failure" });
-          return { failureCode: "state" };
-        }
+    if (
+      conversation.identity.kind === "thread" &&
+      this.#stateStore &&
+      !this.#stateStore.getConversationRecord(conversation.identity)
+    ) {
+      try {
+        await this.#stateStore.setConversationRecord(conversation.identity);
+      } catch {
+        this.#triggerFatal({ code: "state", message: "Private bridge state failure" });
+        return { failureCode: "state" };
       }
+    }
+    try {
       const session = await this.#acp.createSession(sessionOptions(this.#config));
       if (isMethodError(session) && conversation.identity.kind === "thread") return { methodFailure: true };
       if (isFatalAcpOutcome(session)) {
@@ -1417,7 +1426,7 @@ export class BridgeCoordinator {
         this.#sessionStatePreparation = (
           this.#loadSession
             ? this.#stateStore.pruneSessionMappings(this.#config.matrix.allowedRooms)
-            : this.#stateStore.discardSessionMappings()
+            : this.#stateStore.discardSessionMappings(this.#config.matrix.allowedRooms)
         ).then(() => {});
       } catch {
         this.#triggerFatal({
@@ -1445,18 +1454,7 @@ export class BridgeCoordinator {
     }
     // The first affected event gets one best-effort generic response.  It is
     // deliberately attempted before the fatal state suppresses new output.
-    const parts = renderMatrixResponse({
-      roomId: run.room.roomId,
-      inboundEventId: run.entry.event.eventId,
-      ...routingForEvent(run.entry.event),
-      outcome: { kind: "error" },
-      maxOutputBytes: this.#config.limits.maxOutputBytes,
-      maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
-    });
-    await this.#deliverParts(run.room, parts, {
-      allowDuringStop: true,
-      retry: false,
-    });
+    await this.#deliverRunResponse(run, { kind: "error" }, { allowDuringStop: true, retry: false });
     this.#triggerFatal({
       code: failureCode,
       message: "ACP session creation failed",
@@ -1668,18 +1666,38 @@ export class BridgeCoordinator {
       }
       if (typeof update.text !== "string") return;
     }
-    this.#renderingBySession.get(update.sessionId)?.output.accept(update);
+    const rendering = this.#renderingBySession.get(update.sessionId);
+    if (update.kind === "session_info_update") {
+      rendering?.queue.updateTitle(update.title);
+      return;
+    }
+    rendering?.output.accept(update);
+  }
+
+  async #deliverRunResponse(
+    { room, entry, conversation }: ActiveRun,
+    response: RenderableResponse,
+    options?: DeliveryOptions,
+  ): Promise<void> {
+    const snapshot = conversation.metadata?.current;
+    const routing = routingForEvent(entry.event);
+    await this.#deliverDescriptor(
+      room.roomId,
+      entry.event.eventId,
+      response,
+      snapshot ? { ...routing, snapshot } : routing,
+      options,
+    );
   }
 
   async #deliverDescriptor(
     roomId: MatrixRoomId,
     inboundEventId: MatrixEventId,
-    descriptor: MatrixResponseDescriptor,
+    descriptor: RenderableResponse,
     routing: MatrixOutputRouting = {},
+    options: DeliveryOptions = {},
   ): Promise<void> {
-    if (this.#stopping || this.#fatal !== undefined) {
-      return;
-    }
+    if ((this.#stopping || this.#fatal !== undefined) && !options.allowDuringStop) return;
     const parts = renderMatrixResponse({
       roomId,
       inboundEventId,
@@ -1688,23 +1706,9 @@ export class BridgeCoordinator {
       maxOutputBytes: this.#config.limits.maxOutputBytes,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
     });
-    await this.#deliverParts(this.#room(roomId), parts, { retry: true });
-  }
-
-  async #deliverParts(
-    room: RoomState,
-    parts: readonly RenderedMatrixPart[],
-    options: DeliveryOptions = {},
-  ): Promise<boolean> {
-    if (
-      (this.#stopping && options.allowDuringStop !== true) ||
-      (this.#fatal !== undefined && options.allowDuringStop !== true)
-    ) {
-      return false;
-    }
     this.#outboundOperations += 1;
     try {
-      return await this.#delivery.sendParts(room.roomId, parts, options);
+      await this.#delivery.sendParts(roomId, parts, options);
     } finally {
       this.#outboundOperations = Math.max(0, this.#outboundOperations - 1);
       this.#resolveIdleWaiters();

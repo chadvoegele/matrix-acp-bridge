@@ -19,7 +19,7 @@ void test("parallel tool patches coalesce status-only changes and flush cumulati
   collector.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "a", status: "in_progress" });
   assert.equal(records.length, 2);
   clock.advanceBy(100);
-  assert.equal(records.at(-1)?.tool?.status, "in_progress");
+  assert.equal(records.at(-1)?.tool?.call.status, "in_progress");
   collector.accept({
     sessionId: "s",
     kind: "tool_call_update",
@@ -40,13 +40,15 @@ void test("parallel tool patches coalesce status-only changes and flush cumulati
     status: "completed",
     terminalOutput: { data: " last" },
   });
-  const final = records.at(-2)!.tool!;
-  assert.equal(final.content?.[0]?.type === "content" && final.content[0].text, "final result");
-  assert.equal(final.terminalSmall, "first last");
+  const final = records.at(-2)!.tool!.call;
+  assert.deepEqual(final.content, [
+    { type: "content", content: { type: "text", text: "final result" } },
+    { type: "content", content: { type: "text", text: "first last" } },
+  ]);
   assert.equal(final.status, "completed");
   assert.deepEqual(records.at(-1), { id: "identified:a" });
   assert.equal(collector.activeCount, 1);
-  assert.equal(records[0]?.tool?.status, "pending");
+  assert.equal(records[0]?.tool?.call.status, "pending");
   collector.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "b", status: "failed" });
   assert.deepEqual(records.at(-1), { id: "identified:b" });
   assert.equal(collector.activeCount, 0);
@@ -104,7 +106,7 @@ void test("capacity rejection releases unaccepted model entries even when the ca
     onCapacity: () => {
       failures += 1;
     },
-    sink: { flush: (_id, content) => records.push(content.title!), finish: () => {} },
+    sink: { flush: (_id, content) => records.push(content.call.title), finish: () => {} },
   });
   collector.accept({ sessionId: "s", kind: "tool_call", toolCallId: "accepted", title: "accepted" });
   for (let index = 0; index < 20; index++)

@@ -220,6 +220,33 @@ function steer(client: AcpClient, sessionId: string, text: string, timeoutMs = 1
   return client.steer(sessionId, text, timeoutMs);
 }
 
+void test("SDK session info accepts standard titles and ignores nonstandard summaries", async () => {
+  const input = createFakeInput();
+  const output = createFakeOutput();
+  const client = newClient(input, output);
+  await initialize(client, input, output);
+  const sessionId = await createSession(client, input, output);
+  const updates: unknown[] = [];
+  client.onUpdate((update) => updates.push(update));
+  for (const fields of [
+    { title: "Title" },
+    { summary: "Short" },
+    { title: "Renamed", summary: "Private", _meta: { summary: "Old", pidAcp: { summary: "Nested" } } },
+    { _meta: { summary: "Later", private: "discard" } },
+    { _meta: { pidAcp: { summary: "Nested", private: "discard" } } },
+  ]) {
+    input.push(
+      rpcNotification("session/update", { sessionId, update: { sessionUpdate: "session_info_update", ...fields } }),
+    );
+  }
+  await new Promise((resolve) => setImmediate(resolve));
+  assert.deepEqual(updates, [
+    { sessionId, kind: "session_info_update", title: "Title" },
+    { sessionId, kind: "session_info_update", title: "Renamed" },
+  ]);
+  await client.close();
+});
+
 void test("binds exact ACP v1 initialize and lazy session/new requests", async () => {
   const input = createFakeInput();
   const output = createFakeOutput();
@@ -663,9 +690,9 @@ void test("client activity remains Unicode-safe and visibly truncated through re
       "a".repeat(8192 - Buffer.byteLength(OUTPUT_TRUNCATION_MARKER)) + OUTPUT_TRUNCATION_MARKER,
     );
   }
-  if (tool.type === "tool")
-    assert.equal(tool.content?.[0]?.type === "content" && tool.content[0].text, "b".repeat(8190));
-  if (many.type === "tool") assert.equal(many.contentCut, true);
+  const block = tool.call.content?.[0];
+  assert.equal(block?.type === "content" && block.content.text, "b".repeat(8190));
+  assert.equal(many.call._meta?.["me.voegele.acp"].truncated, true);
   await client.close();
 });
 

@@ -5,7 +5,6 @@ import { ActivityCardCollector } from "./activity-card-collector.js";
 import type { Clock } from "./clock.js";
 import type { AgentTextSettings } from "./config.js";
 import type { ConversationPublication } from "./conversation-publication.js";
-import { matrixHtmlEditContentBytes, type MatrixHtmlBody, type MatrixOutputRouting } from "./matrix-message-content.js";
 import { renderMatrixTextChunks } from "./matrix-text-rendering.js";
 import { renderOutput } from "./output-sink.js";
 import { TextCollector } from "./text-collector.js";
@@ -18,7 +17,6 @@ interface SessionOutputOptions {
   readonly maxEventsPerCard: number;
   readonly maxRetainedEvents: number;
   readonly queue: ConversationPublication;
-  readonly routing?: MatrixOutputRouting;
   readonly clock?: Clock;
   readonly onAbandoned: (reason: "lifecycle") => void;
 }
@@ -33,6 +31,8 @@ export class SessionOutput {
 
   readonly #tools: ToolCollector;
 
+  readonly #threaded: boolean;
+
   #responseId: string | undefined;
 
   #hasIdentifiedThought = false;
@@ -40,18 +40,20 @@ export class SessionOutput {
   #closed = false;
 
   constructor(options: SessionOutputOptions) {
-    const measure = (rendered: MatrixHtmlBody) => matrixHtmlEditContentBytes({ ...rendered, ...options.routing });
+    this.#threaded = options.queue.threaded;
+    const measure = options.queue.measureEdit;
     this.#cards = new ActivityCardCollector({
       limits: {
         maxEvents: options.maxEventsPerCard,
         maxMessageBytes: options.maxMatrixMessageBytes,
-        measure: (card) => measure(renderActivityCard(card, Number.MAX_SAFE_INTEGER, measure)),
+        measure: (card) =>
+          measure(renderActivityCard({ ...card, collapsed: true }, Number.MAX_SAFE_INTEGER, measure, this.#threaded)),
       },
       maxRetainedEvents: options.maxRetainedEvents,
       onCapacity: () => options.queue.shed(),
       sink: renderOutput(
         options.queue.cards,
-        (card) => [renderActivityCard(card, options.maxMatrixMessageBytes, measure)],
+        (card) => [renderActivityCard(card, options.maxMatrixMessageBytes, measure, this.#threaded)],
         () => options.queue.fail("delivery"),
       ),
     });
@@ -59,7 +61,10 @@ export class SessionOutput {
       ...options,
       sink: renderOutput(
         options.queue.messages,
-        (content) => renderMatrixTextChunks(content.text, options.maxMatrixMessageBytes, measure),
+        (content) => {
+          options.queue.updateAnswer(content.text);
+          return renderMatrixTextChunks(content.text, options.maxMatrixMessageBytes, measure);
+        },
         () => options.queue.fail("delivery"),
       ),
     });
@@ -87,6 +92,10 @@ export class SessionOutput {
     });
   }
 
+  get pendingAnswer(): string {
+    return this.#messages.pendingText;
+  }
+
   get retainedEvents(): number {
     return this.#cards.retainedEvents;
   }
@@ -102,10 +111,13 @@ export class SessionOutput {
   accept(update: AcpUpdate): void {
     if (this.#closed) return;
     if (update.kind === "tool_call" || update.kind === "tool_call_update") {
-      this.#tools.accept(update);
+      // Thread fallbacks are public too. Never derive a path, script or result from raw fields.
+      const { rawInput: _input, rawOutput: _output, ...display } = update;
+      this.#tools.accept(this.#threaded ? display : update);
       return;
     }
     if (update.kind !== "agent_message_chunk" && update.kind !== "agent_thought_chunk") return;
+    if (this.#threaded && update.kind === "agent_thought_chunk") return;
     if (!isUsableMessageId(update.messageId)) return;
     if (update.messageId !== this.#responseId) {
       this.#messages.finish();

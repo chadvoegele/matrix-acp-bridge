@@ -534,7 +534,7 @@ void test("thread records isolate modes, roots and rooms, persist sessionless ad
   });
 });
 
-void test("room pruning removes all thread identities while no-load startup discards both modes and preserves live identities", async () => {
+void test("room pruning removes disallowed threads; no-load startup retains allowed identities and the ledger", async () => {
   await withStateDir(async (stateDir) => {
     const store = await openStore(stateDir);
     await store.setSessionMapping(ROOM_ONE, "room-session");
@@ -549,9 +549,12 @@ void test("room pruning removes all thread identities while no-load startup disc
     assert.deepEqual(reopened.getConversationRecords(), [THREAD_OTHER_ROOM]);
     const live = new InMemorySessionStore();
     live.setConversationRecord({ ...THREAD_OTHER_ROOM, sessionId: "live-session" });
-    assert.equal(await reopened.discardSessionMappings(), true);
-    assert.equal(await reopened.discardSessionMappings(), false);
-    assert.deepEqual((await openStore(stateDir)).getConversationRecords(), []);
+    await reopened.setConversationRecord({ ...THREAD_OTHER_ROOM, sessionId: "old-session" });
+    await reopened.setConversationRecord(THREAD_TWO);
+    await reopened.setSessionMapping(ROOM_TWO, "old-room");
+    assert.equal(await reopened.discardSessionMappings([ROOM_TWO]), true);
+    assert.equal(await reopened.discardSessionMappings([ROOM_TWO]), false);
+    assert.deepEqual((await openStore(stateDir)).getConversationRecords(), [THREAD_OTHER_ROOM]);
     assert.equal(live.resetConversation(THREAD_OTHER_ROOM), true);
     assert.deepEqual(live.getConversationRecord(THREAD_OTHER_ROOM), THREAD_OTHER_ROOM);
     assert.deepEqual(reopened.getSnapshot().completedEventIds, { [ROOM_ONE]: [EVENT_ONE] });
@@ -596,6 +599,7 @@ void test("strict thread schema rejects unexpected fields, malformed records and
     [{ ...record, sessionId: "" }],
     [{ ...record, sessionId: null }],
     [{ ...record, sessionId: "secret\nvalue" }],
+    [{ ...record, snapshot: { title: "secret" } }],
     [{ ...record, extra: "secret" }],
     [record, { ...record, sessionId: "duplicate" }],
   ];

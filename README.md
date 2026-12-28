@@ -21,6 +21,7 @@ flowchart LR
 6. encrypted messages
 7. independent conversations in Matrix threads
 8. mid-turn steering for agents that advertise support
+9. ACP extensions for Matrix (`me.voegele.acp.bridge`, `me.voegele.acp.session`, `me.voegele.acp.activity`)
 
 ## Installation and verification
 

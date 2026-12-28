@@ -23,7 +23,7 @@ import {
   type MatrixSdkRoomLike,
 } from "./matrix-client.js";
 import { DEFAULT_LIMITS, type BridgeConfig, type MatrixConfig } from "./config.js";
-import { matrixHtmlContentBytes, matrixThreadRelation } from "./matrix-message-content.js";
+import { matrixHtmlContent, matrixHtmlContentBytes, matrixThreadRelation } from "./matrix-message-content.js";
 import type { DiagnosticFields, DiagnosticSink } from "./diagnostics.js";
 import type { CryptoStatePaths } from "./crypto-contracts.js";
 import type { InboundMatrixEvent, MatrixSyncBatch } from "./matrix-client.js";
@@ -348,6 +348,173 @@ function readyClient(): FakeSdkClient {
   return client;
 }
 
+const discoveryType = "me.voegele.acp.bridge";
+const threadAd = { version: 1, response_mode: "thread" };
+
+function discoveryClient() {
+  const sdk = readyClient();
+  const ads = new Map<string, MatrixSdkEventLike>();
+  const writes: unknown[][] = [];
+  const settings = { power: 0, levels: {} as Record<string, unknown>, forbidden: false };
+  const client = Object.assign(sdk, {
+    getRooms: () =>
+      [...sdk.rooms.keys()].map((roomId) => ({
+        ...room(roomId),
+        currentState: {
+          getStateEvents: (type: string, key: string) =>
+            type === discoveryType && key === BRIDGE_USER_ID ? ads.get(roomId) : null,
+        },
+      })),
+    async roomState(roomId: string) {
+      const ad = ads.get(roomId);
+      return [
+        {
+          type: "m.room.power_levels",
+          state_key: "",
+          content: { users: { [BRIDGE_USER_ID]: settings.power }, ...settings.levels },
+        },
+        ...(ad
+          ? [{ type: discoveryType, state_key: BRIDGE_USER_ID, sender: ad.getSender()!, content: ad.getContent() }]
+          : []),
+      ];
+    },
+    async sendStateEvent(...args: unknown[]) {
+      writes.push(args);
+      if (settings.forbidden) throw Object.assign(new Error("private"), { httpStatus: 403 });
+    },
+  });
+  return { client, settings, ads, writes };
+}
+
+void test("daemon automatically advertises allowed rooms and reconciles routing on startup, except during crypto setup", async () => {
+  const scenarios: Array<{
+    existing?: Record<string, unknown> | undefined;
+    expected?: Record<string, unknown> | undefined;
+    sender?: string;
+    mode?: MatrixConfig["responseMode"];
+    intakeEnabled?: boolean;
+  }> = [
+    { existing: undefined, expected: threadAd },
+    { existing: threadAd, expected: undefined },
+    { existing: threadAd, sender: ALICE, expected: threadAd },
+    { existing: threadAd, mode: "room", expected: { version: 1, response_mode: "room" } },
+    { existing: {}, expected: threadAd },
+    { existing: undefined, intakeEnabled: false, expected: undefined },
+  ];
+  for (const { existing, expected, sender = BRIDGE_USER_ID, mode = "thread", intakeEnabled = true } of scenarios) {
+    const { client, settings, ads, writes } = discoveryClient();
+    settings.power = 50;
+    if (existing) ads.set(ROOM_ID, event({ sender, content: existing }));
+    const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: mode }, "token", { client });
+    await adapter.start({ intakeEnabled });
+    await adapter.stop();
+    assert.deepEqual(writes, expected ? [[ROOM_ID, discoveryType, expected, BRIDGE_USER_ID]] : []);
+  }
+});
+
+void test("v12 additional creators can advertise without a power-level event", async () => {
+  const { client, writes } = discoveryClient();
+  const sdk: MatrixSdkClientLike = client;
+  sdk.roomState = async () => [
+    { type: "m.room.create", sender: ALICE, content: { room_version: "12", additional_creators: [BRIDGE_USER_ID] } },
+  ];
+  const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "token", { client });
+  await adapter.start();
+  assert.deepEqual(writes, [[ROOM_ID, discoveryType, threadAd, BRIDGE_USER_ID]]);
+  await adapter.stop();
+});
+
+void test("stopping intake cancels a discovery retry waiting on state and its queued successor", async () => {
+  const { client, settings, writes } = discoveryClient();
+  const adapter = createMatrixClientAdapter(CONFIG, "token", { client });
+  await adapter.start();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const sdk: MatrixSdkClientLike = client;
+  const readState = client.roomState.bind(client);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  sdk.roomState = async (roomId) => {
+    reads++;
+    await gate;
+    return readState(roomId);
+  };
+  settings.power = 50;
+  for (let index = 0; index < 2; index++)
+    client.emit(SDK_ROOM_STATE, event({ type: "m.room.power_levels", stateKey: "" }));
+  assert.equal(reads, 1);
+  adapter.stopIntake();
+  release();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(reads, 1);
+  assert.deepEqual(writes, []);
+  await adapter.stop();
+});
+
+void test("validated state wins over a stale advertisement in the SDK timeline", async () => {
+  const { client, settings, writes } = discoveryClient();
+  settings.power = 50;
+  const cached = event({ sender: BRIDGE_USER_ID, content: threadAd });
+  client.getRooms = () => [{ ...room(), currentState: { getStateEvents: () => cached } }];
+  const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "token", { client });
+  await adapter.start();
+  assert.deepEqual(writes, [[ROOM_ID, discoveryType, threadAd, BRIDGE_USER_ID]]);
+  await adapter.stop();
+});
+
+void test("removed rooms withdraw only existing self-authored state", async () => {
+  const { client, settings, ads, writes } = discoveryClient();
+  settings.power = 50;
+  ads.set(ROOM_ID, event({ sender: BRIDGE_USER_ID, content: threadAd }));
+  client.rooms.set(OTHER_ROOM_ID, room(OTHER_ROOM_ID));
+  ads.set(OTHER_ROOM_ID, event({ sender: BRIDGE_USER_ID, content: threadAd }));
+  client.rooms.set("!unrelated:example.org", room("!unrelated:example.org"));
+  client.rooms.set("!foreign:example.org", room("!foreign:example.org"));
+  ads.set("!foreign:example.org", event({ sender: ALICE, content: threadAd }));
+  client.rooms.set("!empty:example.org", room("!empty:example.org"));
+  ads.set("!empty:example.org", event({ sender: BRIDGE_USER_ID, content: {} }));
+  const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "token", { client });
+  await adapter.start();
+  assert.deepEqual(writes, [[OTHER_ROOM_ID, discoveryType, {}, BRIDGE_USER_ID]]);
+  await adapter.stop();
+});
+
+void test("power checks and denied writes keep chat available and retry on a permission change", async () => {
+  const { client, settings, writes } = discoveryClient();
+  settings.levels = { state_default: 60 };
+  const records: Array<{ event: string; fields: DiagnosticFields }> = [];
+  const adapter = createMatrixClientAdapter(CONFIG, "token", { client, diagnostics: captureDiagnostics(records) });
+  await adapter.start();
+  assert.equal(writes.length, 0);
+  assert.ok(records.some(({ fields }) => fields.roomId === ROOM_ID && fields.required === 60));
+  const update = async () => {
+    client.emit(SDK_ROOM_STATE, event({ type: "m.room.power_levels", stateKey: "" }));
+    await new Promise<void>((resolve) => setImmediate(resolve));
+  };
+  settings.levels = { state_default: 60, events: { [discoveryType]: 0 } };
+  settings.forbidden = true;
+  await update();
+  assert.equal(writes.length, 1);
+  assert.equal(records.filter((r) => r.event === "bridge-discovery-denied").length, 2);
+  assert.doesNotMatch(JSON.stringify(records), /private/u);
+  await adapter.sendHtmlMessage({
+    roomId: ROOM_ID,
+    transactionId: "ordinary",
+    body: "reply",
+    formattedBody: "reply" as MatrixSafeHtml,
+  });
+  assert.equal(client.sent.length, 1);
+  assert.equal(adapter.lifecycle, "ready");
+  settings.forbidden = false;
+  await update();
+  await update();
+  assert.equal(writes.length, 2);
+  assert.deepEqual(writes[1], [ROOM_ID, discoveryType, { version: 1, response_mode: "room" }, BRIDGE_USER_ID]);
+  await adapter.stop();
+});
+
 function adapterFor(client: FakeSdkClient): MatrixClientAdapterImpl {
   return createMatrixClientAdapter(CONFIG, "access-token", { client });
 }
@@ -384,6 +551,7 @@ function captureDiagnostics(
 }
 
 interface RealSdkHttpHarnessOptions {
+  readonly history?: (url: URL) => unknown;
   readonly syncFailures?: number;
   readonly syncFailureStatus?: number;
   readonly syncFailureErrcode?: string;
@@ -418,7 +586,9 @@ function createRealSdkHttpHarness(options: RealSdkHttpHarnessOptions = {}): Real
     if (url.pathname.endsWith("/whoami")) {
       body = { user_id: BRIDGE_USER_ID, device_id: "BRIDGE-DEVICE" };
     } else if (url.pathname.endsWith("/versions")) {
-      body = { versions: ["r0.6.0"] };
+      body = { versions: options.history ? ["v1.10"] : ["r0.6.0"] };
+    } else if (options.history && /\/(?:relations|event)\//u.test(url.pathname)) {
+      body = options.history(url);
     } else if (url.pathname.endsWith("/capabilities")) {
       body = { capabilities: {} };
     } else if (url.pathname.endsWith("/pushrules/")) {
@@ -703,6 +873,56 @@ void test("default SDK factory aborts a stalled send at 30 seconds and permits a
       assert.equal(attempts[0], attempts[1]);
     } finally {
       globalThis.setTimeout = previousSetTimeout;
+      await adapter.stop();
+    }
+  });
+});
+
+void test("real SDK reads one recursive page and verifies a missing edit target without replaying events", async () => {
+  const requests: URL[] = [];
+  const snapshot = { version: 1, title: "Title", summary: "Answer: latest", status: "idle", revision: 9 } as const;
+  const message = { threadRootEventId: "$root", body: "Answer", formattedBody: "Answer", snapshot };
+  const original = {
+    event_id: "$original",
+    sender: BRIDGE_USER_ID,
+    room_id: ROOM_ID,
+    type: "m.room.message",
+    content: matrixHtmlContent({ ...message, snapshot: { ...snapshot, revision: 5 } }),
+  };
+  const harness = createRealSdkHttpHarness({
+    history: (url) => {
+      requests.push(url);
+      if (url.pathname.includes("/event/")) return original;
+      return {
+        chunk: [
+          { ...original, event_id: "$user", sender: ALICE },
+          { ...original, event_id: "$edit", content: matrixHtmlContent(message, "$original") },
+        ],
+        next_batch: "ignored",
+      };
+    },
+  });
+  await withFetch(harness.fetch, async () => {
+    const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "runtime-test-token");
+    const batches: MatrixSyncBatch[] = [];
+    adapter.onSyncBatch((batch) => {
+      batches.push(batch);
+    });
+    try {
+      await adapter.start();
+      await assert.rejects(adapter.recoverThreadMetadata(OTHER_ROOM_ID, "$root"));
+      assert.deepEqual(await adapter.recoverThreadMetadata(ROOM_ID, "$root"), snapshot);
+      assert.deepEqual(
+        requests.map((url) => decodeURIComponent(url.pathname)),
+        [`/_matrix/client/v1/rooms/${ROOM_ID}/relations/$root`, `/_matrix/client/v3/rooms/${ROOM_ID}/event/$original`],
+      );
+      assert.deepEqual(Object.fromEntries(requests[0]!.searchParams), { dir: "b", recurse: "true", limit: "10" });
+      const events = batches.flatMap((batch) => batch.rooms.flatMap((room) => room.timeline));
+      assert.deepEqual(
+        events.filter((item) => item.type === "m.room.message").map((item) => item.eventId),
+        ["$offline:example.org"],
+      );
+    } finally {
       await adapter.stop();
     }
   });
@@ -997,6 +1217,12 @@ void test("real SDK keeps runtime retry ownership through three failed syncs aft
           type: "m.room.member",
           state_key: BRIDGE_USER_ID,
           content: { membership: "join" },
+        },
+        {
+          type: discoveryType,
+          state_key: BRIDGE_USER_ID,
+          sender: BRIDGE_USER_ID,
+          content: { version: 1, response_mode: CONFIG.responseMode },
         },
       ]);
     }

@@ -2821,20 +2821,27 @@ void test("post-prompt parallel tools and same-ID text stay isolated across SDK 
               (sent.content["m.new_content"] as { body?: string } | undefined)?.body === `prefix-${index} after tools`,
           );
           assert.equal((continuation?.content["m.relates_to"] as { event_id: string }).event_id, target);
-          const thoughtOriginal = rig.matrixSdk.sent.findIndex((sent) => sent.content.body === `💭 plan-${index}`);
-          assert.ok(thoughtOriginal !== -1);
-          const thoughtEdit: MatrixSendAttempt | undefined = rig.matrixSdk.sent.find(
-            (sent) =>
-              (sent.content["m.new_content"] as { body?: string } | undefined)?.body === `💭 plan-${index} **resumed**`,
-          );
-          assert.equal(
-            (thoughtEdit?.content["m.relates_to"] as { event_id?: string } | undefined)?.event_id,
-            `$sent-${thoughtOriginal + 1}:example.org`,
-          );
-          assert.match(
-            String((thoughtEdit?.content["m.new_content"] as { formatted_body?: string } | undefined)?.formatted_body),
-            /Past agent events.*<strong>resumed<\/strong>/su,
-          );
+          if (responseMode === "thread") {
+            assert.doesNotMatch(JSON.stringify(rig.matrixSdk.sent), /plan-|resumed/u);
+          } else {
+            const thoughtOriginal = rig.matrixSdk.sent.findIndex((sent) => sent.content.body === `💭 plan-${index}`);
+            assert.ok(thoughtOriginal !== -1);
+            const thoughtEdit: MatrixSendAttempt | undefined = rig.matrixSdk.sent.find(
+              (sent) =>
+                (sent.content["m.new_content"] as { body?: string } | undefined)?.body ===
+                `💭 plan-${index} **resumed**`,
+            );
+            assert.equal(
+              (thoughtEdit?.content["m.relates_to"] as { event_id?: string } | undefined)?.event_id,
+              `$sent-${thoughtOriginal + 1}:example.org`,
+            );
+            assert.match(
+              String(
+                (thoughtEdit?.content["m.new_content"] as { formatted_body?: string } | undefined)?.formatted_body,
+              ),
+              /Past agent events.*<strong>resumed<\/strong>/su,
+            );
+          }
           const own: MatrixSendAttempt[] = rig.matrixSdk.sent.filter((sent) => {
             const content = (sent.content["m.new_content"] ?? sent.content) as { body: string };
             return (
@@ -2851,6 +2858,14 @@ void test("post-prompt parallel tools and same-ID text stay isolated across SDK 
             const content = (sent.content["m.new_content"] ?? sent.content) as Record<string, unknown>;
             const relation = content["m.relates_to"] as { event_id: string } | undefined;
             assert.equal(relation?.event_id, responseMode === "thread" ? root : undefined);
+            if (responseMode === "thread") {
+              assert.ok(content["me.voegele.acp.session"]);
+              if (String(content.body).includes(`tool-${index}-`)) assert.ok(content["me.voegele.acp.activity"]);
+              if (sent.content["m.new_content"]) {
+                assert.equal(sent.content["me.voegele.acp.session"], undefined);
+                assert.equal(sent.content["me.voegele.acp.activity"], undefined);
+              }
+            }
           }
           const terminal = own.map(
             (sent) => (sent.content["m.new_content"] ?? sent.content) as { body: string; formatted_body: string },
