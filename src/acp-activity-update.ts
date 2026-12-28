@@ -62,6 +62,7 @@ export interface AcpToolCallUpdate {
   readonly status?: string;
   readonly content?: readonly AcpToolContent[];
   readonly contentCut?: boolean;
+  readonly locationsCut?: boolean;
   readonly activityCut?: boolean;
   readonly locations?: readonly {
     readonly path: string;
@@ -85,8 +86,7 @@ interface AcpSessionInfo {
   readonly messageId?: never;
   readonly kind: "session_info_update";
   readonly sessionId: AcpSessionId;
-  readonly title?: string;
-  readonly summary?: string;
+  readonly title: string;
 }
 
 export type AcpUpdate =
@@ -185,24 +185,28 @@ function boundedInput(value: unknown, budget: ActivityBudget): AcpToolInput | un
   return value === undefined ? undefined : copy(value, 0);
 }
 
-function toolContent(
+const maxToolEntries = 32;
+
+function normalizeToolContent(
   value: unknown,
   budget: ActivityBudget,
 ): { content: readonly AcpToolContent[]; cut: boolean } | undefined {
   if (!Array.isArray(value)) return undefined;
   let cut = false;
-  const content = value.slice(0, 32).flatMap((entry: unknown): AcpToolContent[] => {
+  const take = (text: string) => {
+    const retained = budget.take(text);
+    cut ||= retained !== text;
+    return retained;
+  };
+  const content = value.slice(0, maxToolEntries).flatMap((entry: unknown): AcpToolContent[] => {
     if (!isRecord(entry)) return [];
     if (entry.type === "content" && isRecord(entry.content) && entry.content.type === "text") {
-      const text = boundedString(entry.content.text, budget);
-      cut ||= budget.cut;
-      return text === undefined ? [] : [{ type: "content", text }];
+      return typeof entry.content.text === "string" ? [{ type: "content", text: take(entry.content.text) }] : [];
     }
     if (entry.type === "diff" && typeof entry.path === "string") {
-      const path = boundedString(entry.path, budget)!;
-      const oldText = boundedString(entry.oldText, budget);
-      const newText = boundedString(entry.newText, budget);
-      cut ||= budget.cut;
+      const path = take(entry.path);
+      const oldText = typeof entry.oldText === "string" ? take(entry.oldText) : undefined;
+      const newText = typeof entry.newText === "string" ? take(entry.newText) : undefined;
       const oldField = entry.oldText === null ? { oldText: null } : oldText === undefined ? {} : { oldText };
       return [
         {
@@ -226,21 +230,17 @@ function toolContent(
   return { content, cut: cut || content.length < value.length };
 }
 
-function toolLocations(value: unknown, budget: ActivityBudget): AcpToolCallUpdate["locations"] {
-  if (!Array.isArray(value)) return undefined;
-  budget.cut ||= value.length > 32;
-  return value.slice(0, 32).flatMap((entry: unknown) =>
-    isRecord(entry) && typeof entry.path === "string"
-      ? [
-          {
-            path: boundedString(entry.path, budget)!,
-            ...(typeof entry.line === "number" && Number.isSafeInteger(entry.line) && entry.line > 0
-              ? { line: entry.line }
-              : {}),
-          },
-        ]
-      : [],
-  );
+function normalizeToolLocations(value: unknown, budget: ActivityBudget) {
+  if (!Array.isArray(value)) return {};
+  let cut = value.length > maxToolEntries;
+  const locations = value.slice(0, maxToolEntries).flatMap((entry: unknown) => {
+    if (!isRecord(entry) || typeof entry.path !== "string") return [];
+    const path = budget.take(entry.path);
+    cut ||= path !== entry.path;
+    const line = entry.line;
+    return [{ path, ...(typeof line === "number" && Number.isSafeInteger(line) && line > 0 ? { line } : {}) }];
+  });
+  return { locations, ...(cut ? { locationsCut: true } : {}) };
 }
 
 function terminalMetadata(
@@ -311,14 +311,7 @@ export function normalizeAcpUpdateNotification(parameters: unknown): AcpUpdate |
   const { sessionId, update } = parameters;
   const kind = update.sessionUpdate;
   if (kind === "session_info_update") {
-    const meta = isRecord(update._meta) ? update._meta : {};
-    const summary = update.summary ?? meta.summary ?? (isRecord(meta.pidAcp) ? meta.pidAcp.summary : undefined);
-    return {
-      sessionId,
-      kind,
-      ...(typeof update.title === "string" ? { title: update.title } : {}),
-      ...(typeof summary === "string" ? { summary } : {}),
-    };
+    return typeof update.title === "string" ? { sessionId, kind, title: update.title } : undefined;
   }
   const id = typeof update.messageId === "string" ? update.messageId : undefined;
 
@@ -351,8 +344,8 @@ export function normalizeAcpUpdateNotification(parameters: unknown): AcpUpdate |
     const toolKind = boundedString(update.kind, budget);
     const status = boundedString(update.status, budget);
     const title = boundedString(update.title, budget);
-    const locations = toolLocations(update.locations, budget);
-    const content = toolContent(update.content, budget);
+    const locations = normalizeToolLocations(update.locations, budget);
+    const content = normalizeToolContent(update.content, budget);
     const terminal = terminalMetadata(update._meta, budget);
     const rawInput = boundedInput(update.rawInput, budget);
     const rawOutput = boundedInput(update.rawOutput, budget);
@@ -370,7 +363,7 @@ export function normalizeAcpUpdateNotification(parameters: unknown): AcpUpdate |
             content: content.content,
             ...(content.cut ? { contentCut: true } : {}),
           }),
-      ...(locations === undefined ? {} : { locations }),
+      ...locations,
       ...(rawInput === undefined ? {} : { rawInput }),
       ...(rawOutput === undefined ? {} : { rawOutput }),
       ...terminal,

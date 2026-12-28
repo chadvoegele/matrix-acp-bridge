@@ -50,7 +50,6 @@ export type MatrixDeviceId = string;
 export interface MatrixHtmlMessage extends MatrixOutputRouting, MatrixHtmlBody {
   readonly roomId: MatrixRoomId;
   readonly transactionId: string;
-  readonly body: string;
   readonly formattedBody: MatrixSafeHtml;
   /** When present, send an m.replace edit of this event. */
   readonly targetEventId?: MatrixEventId;
@@ -1471,6 +1470,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
   }
 
   stopIntake(): void {
+    this.#discovery?.stop();
     this.#intakeStopped = true;
     this.#pendingBatchEvents.length = 0;
     this.#encryptedEvents.clear();
@@ -2645,6 +2645,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
       return;
     }
     this.#fatalEmitted = true;
+    this.#discovery?.stop();
     this.#intakeStopped = true;
     this.#pendingBatchEvents.length = 0;
     for (const listener of this.#fatalListeners) {

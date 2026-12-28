@@ -1,12 +1,15 @@
 import { systemClock, type Clock } from "./clock.js";
-import type { SessionSnapshot, ThreadSnapshots } from "./session-snapshot.js";
+import {
+  reserveSessionBytes,
+  type ConversationMetadataSnapshot,
+  type ConversationMetadata,
+} from "./conversation-metadata.js";
 import type { MatrixEventId } from "./matrix-client.js";
 import { matrixHtml } from "./matrix-html.js";
 import {
   matrixHtmlContentBytes,
   matrixHtmlEditContentBytes,
-  replySession,
-  reservedSessionBytes,
+  getReplySession,
   type MatrixHtmlBody,
   type MatrixOutputRouting,
 } from "./matrix-message-content.js";
@@ -36,7 +39,7 @@ interface Publication {
 }
 
 export interface MatrixOutputPublication extends MatrixHtmlBody {
-  readonly snapshot?: SessionSnapshot;
+  readonly snapshot?: ConversationMetadataSnapshot;
   readonly id: string;
   readonly partIndex: number;
   readonly targetEventId?: MatrixEventId;
@@ -46,7 +49,7 @@ interface ConversationPublicationOptions {
   readonly maximumPending: number;
   readonly maxMatrixMessageBytes: number;
   readonly routing?: MatrixOutputRouting;
-  readonly snapshots?: ThreadSnapshots;
+  readonly metadata?: ConversationMetadata;
   readonly publish: (emitter: Emitter, publication: MatrixOutputPublication) => Promise<MatrixEventId | undefined>;
   readonly onFailure: (reason: PublicationFailure) => void;
   readonly clock?: Clock;
@@ -68,7 +71,7 @@ export class ConversationPublication {
 
   #latest: { emitter: Emitter; message: MatrixOutputPublication } | undefined;
 
-  #publishedSnapshot: SessionSnapshot | undefined;
+  #publishedSnapshot: ConversationMetadataSnapshot | undefined;
 
   #refresh = false;
 
@@ -93,11 +96,11 @@ export class ConversationPublication {
     this.messages = this.#bind("text");
     this.cards = this.#bind("activity");
     this.threaded = options.routing?.threadRootEventId !== undefined;
-    const reserve = reservedSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes);
+    const reserve = reserveSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes);
     this.measureEdit = (part) => reserve + matrixHtmlEditContentBytes({ ...part, ...options.routing });
-    if (options.snapshots) {
+    if (options.metadata) {
       this.onStop(
-        options.snapshots.onChange(() => {
+        options.metadata.onChange(() => {
           this.#refresh = true;
           this.#start();
         }),
@@ -105,12 +108,12 @@ export class ConversationPublication {
     }
   }
 
-  answer(text: string): void {
-    this.#options.snapshots?.answer(text);
+  updateAnswer(text: string): void {
+    this.#options.metadata?.updateAnswer(text);
   }
 
-  metadata(title?: string, summary?: string): void {
-    this.#options.snapshots?.metadata(title, summary);
+  updateTitle(title: string): void {
+    this.#options.metadata?.updateTitle(title);
   }
 
   get pendingCount(): number {
@@ -243,7 +246,7 @@ export class ConversationPublication {
         if (this.#refresh) {
           this.#refresh = false;
           const latest = this.#latest;
-          if (latest && this.#publishedSnapshot !== this.#options.snapshots?.current) {
+          if (latest && this.#publishedSnapshot !== this.#options.metadata?.current) {
             await this.#publish(latest.emitter, latest.message);
           }
           continue;
@@ -286,17 +289,16 @@ export class ConversationPublication {
   }
 
   async #publish(emitter: Emitter, message: MatrixOutputPublication): Promise<MatrixEventId | undefined> {
-    const snapshots = this.#options.snapshots;
-    if (!snapshots) return this.#options.publish(emitter, message);
-    const snapshot = await snapshots.persisted();
+    const { metadata } = this.#options;
+    if (!metadata) return this.#options.publish(emitter, message);
+    const snapshot = await metadata.persisted();
     if (this.#stopped) return;
     if (message === this.#latest?.message && this.#pending.length > 0) {
       this.#refresh = true;
       return;
     }
-    const fields = replySession(
-      this.#options.routing ?? {},
-      snapshot,
+    const fields = getReplySession(
+      { ...this.#options.routing, ...(snapshot ? { snapshot } : {}) },
       this.#options.maxMatrixMessageBytes,
       message,
       message.targetEventId,

@@ -47,6 +47,21 @@ void test("validates notification envelopes without requiring known update kinds
   });
 });
 
+void test("session info projects only the standard title, even before SDK filtering", () => {
+  const fields = {
+    sessionUpdate: "session_info_update",
+    summary: "private",
+    _meta: { summary: "private", pidAcp: { summary: "private" } },
+  };
+  assert.equal(normalize(fields), undefined);
+  assert.equal(normalize({ ...fields, title: null }), undefined);
+  assert.deepEqual(normalize({ ...fields, title: "Public" }), {
+    kind: "session_info_update",
+    sessionId: "session",
+    title: "Public",
+  });
+});
+
 void test("preserves ignored-kind aliases and drops invalid message IDs", () => {
   const aliases = {
     user_message_chunk: "user_message_chunk",

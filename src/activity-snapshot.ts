@@ -1,5 +1,5 @@
 import type { ToolCall, ToolKind, ToolCallStatus } from "@agentclientprotocol/sdk";
-import { boundedContent, boundTerminal, type AcpActivity, type DisplayToolCall } from "./acp-activity.js";
+import { boundContent, boundTerminal, type AcpActivity, type DisplayToolCall } from "./acp-activity.js";
 import { takeBytes } from "./bounded-text.js";
 
 const kinds = new Set<string>([
@@ -60,7 +60,7 @@ function limitToolDetail(call: DisplayToolCall, limit: number): DisplayToolCall 
       ];
       cut = true;
     } else {
-      const bounded = boundedContent(call.content, limit);
+      const bounded = boundContent(call.content, limit);
       result.content = bounded.content;
       cut ||= bounded.cut;
     }
@@ -69,7 +69,7 @@ function limitToolDetail(call: DisplayToolCall, limit: number): DisplayToolCall 
   return result;
 }
 
-export function activitySnapshot(events: readonly AcpActivity[], limit?: number): ActivitySnapshot | undefined {
+export function createActivitySnapshot(events: readonly AcpActivity[], limit?: number): ActivitySnapshot | undefined {
   const updates: PublishedToolCall[] = [];
   const ids = new Set<string>();
   for (const event of events) {

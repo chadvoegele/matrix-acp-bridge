@@ -7,6 +7,8 @@ export const ACTIVITY_RESULT_DETAIL_BYTES = 8192;
 
 export const ACTIVITY_TITLE_DETAIL_BYTES = 2048;
 
+const pathDetailBytes = 1024;
+
 export interface BoundedText {
   readonly text: string;
   readonly cut: boolean;
@@ -71,18 +73,18 @@ function inputPath(value: AcpToolCallUpdate["rawInput"]): string | undefined {
   return undefined;
 }
 
-function textBlock(text: string): DisplayContent {
+function createTextBlock(text: string): DisplayContent {
   return { type: "content", content: { type: "text", text } };
 }
 
-export function boundedContent(content: readonly DisplayContent[], limit = ACTIVITY_RESULT_DETAIL_BYTES) {
+export function boundContent(content: readonly DisplayContent[], limit = ACTIVITY_RESULT_DETAIL_BYTES) {
   const result: DisplayContent[] = [];
   let left = limit;
   let cut = false;
   for (const item of content) {
     if (item.type === "content") {
       const bounded = takeBytes(cleanActivityText(item.content.text), left);
-      result.push(textBlock(bounded.text));
+      result.push(createTextBlock(bounded.text));
       left -= Buffer.byteLength(bounded.text, "utf8");
       cut ||= bounded.cut;
     } else {
@@ -91,7 +93,7 @@ export function boundedContent(content: readonly DisplayContent[], limit = ACTIV
       const next = typeof item.newText === "string" ? takeBytes(cleanActivityText(item.newText), left) : undefined;
       if (next) left -= Buffer.byteLength(next.text, "utf8");
       const oldField = item.oldText === null ? { oldText: null } : {};
-      const path = takeBytes(cleanActivityText(item.path), Math.min(1024, limit));
+      const path = takeBytes(cleanActivityText(item.path), Math.min(pathDetailBytes, limit));
       cut ||= path.cut;
       result.push({
         type: "diff",
@@ -147,8 +149,48 @@ interface ToolState {
 }
 
 export function boundTerminal(text: string, limit: number): string {
+  if (Buffer.byteLength(text) <= limit) return text;
   const tail = Math.floor(limit / 4);
-  return `${takeBytes(text, limit - tail - 2).text}\n\n${takeBytes(text, tail, true).text}`;
+  const separator = "\n\n";
+  return takeBytes(text, limit - tail - separator.length).text + separator + takeBytes(text, tail, true).text;
+}
+
+function applyToolDetails(state: ToolState, call: DisplayToolCall, update: AcpToolCallUpdate): void {
+  if (update.title !== undefined) {
+    const title = takeBytes(cleanActivityText(update.title), ACTIVITY_TITLE_DETAIL_BYTES);
+    call.title = title.text;
+    state.titleCut = title.cut;
+  }
+  if (update.toolKind !== undefined) call.kind = update.toolKind;
+  if (update.status !== undefined) call.status = update.status;
+  if (!update.locations) return;
+  state.locationsCut = update.locationsCut === true;
+  call.locations = update.locations.map(({ path, line }) => {
+    const bounded = takeBytes(cleanActivityText(path), pathDetailBytes);
+    state.locationsCut ||= bounded.cut;
+    return { path: bounded.text, ...(line === undefined ? {} : { line }) };
+  });
+}
+
+function applyToolOutput(state: ToolState, call: DisplayToolCall, update: AcpToolCallUpdate): void {
+  if (update.content) {
+    state.terminalReference = update.content.some((item) => item.type === "terminal");
+    const blocks = update.content
+      .filter((item) => item.type !== "terminal")
+      .map((item) => (item.type === "content" ? createTextBlock(item.text) : item));
+    const bounded = boundContent(blocks);
+    state.content = bounded.content;
+    state.contentCut = bounded.cut || update.contentCut === true;
+  }
+  if (update.terminalOutput) {
+    const text = state.terminal + cleanActivityText(update.terminalOutput.data);
+    state.terminal = boundTerminal(text, ACTIVITY_RESULT_DETAIL_BYTES);
+    state.terminalCut ||= state.terminal !== text || update.terminalOutput.originalBytes !== undefined;
+  }
+  if (state.terminal) {
+    state.event.hasTerminal = true;
+    call.content = [...(state.content ?? []), createTextBlock(state.terminal)];
+  } else if (state.content) call.content = state.content;
 }
 
 /** Applies bounded field-specific tool patches, independently of scheduling and cards. */
@@ -189,43 +231,8 @@ export class AcpToolModel {
     }
     const { event } = state;
     const call = { ...event.call };
-    if (update.title !== undefined) {
-      const title = takeBytes(cleanActivityText(update.title), ACTIVITY_TITLE_DETAIL_BYTES);
-      call.title = title.text;
-      state.titleCut = title.cut;
-    }
-    if (update.toolKind !== undefined) call.kind = update.toolKind;
-    if (update.status !== undefined) call.status = update.status;
-    if (update.locations !== undefined) {
-      let cut = false;
-      call.locations = update.locations.map(({ path, line }) => {
-        const bounded = takeBytes(cleanActivityText(path), 1024);
-        cut ||= bounded.cut;
-        return { path: bounded.text, ...(line === undefined ? {} : { line }) };
-      });
-      state.locationsCut = cut;
-    }
-    if (update.content !== undefined) {
-      state.terminalReference = update.content.some((item) => item.type === "terminal");
-      const blocks = update.content
-        .filter((item) => item.type !== "terminal")
-        .map((item) => (item.type === "content" ? textBlock(item.text) : item));
-      const bounded = boundedContent(blocks);
-      state.content = bounded.content;
-      state.contentCut = bounded.cut || update.contentCut === true;
-    }
-    state.contentCut ||= update.activityCut === true;
-    if (update.terminalOutput?.data) {
-      const text = state.terminal + cleanActivityText(update.terminalOutput.data);
-      state.terminalCut ||=
-        Buffer.byteLength(text) > ACTIVITY_RESULT_DETAIL_BYTES ||
-        (update.terminalOutput.originalBytes ?? 0) > ACTIVITY_RESULT_DETAIL_BYTES;
-      state.terminal = state.terminalCut ? boundTerminal(text, ACTIVITY_RESULT_DETAIL_BYTES) : text;
-    }
-    if (state.terminal) {
-      event.hasTerminal = true;
-      call.content = [...(state.content ?? []), textBlock(state.terminal)];
-    } else if (state.content) call.content = state.content;
+    applyToolDetails(state, call, update);
+    applyToolOutput(state, call, update);
     if (
       state.titleCut ||
       state.locationsCut ||
@@ -243,7 +250,7 @@ export class AcpToolModel {
   #applyRoomDetails(event: AcpToolActivity, update: AcpToolCallUpdate): void {
     if (update.rawInput !== undefined) {
       const path = inputPath(update.rawInput);
-      if (path !== undefined) event.path = takeBytes(cleanActivityText(path), 1024).text;
+      if (path !== undefined) event.path = takeBytes(cleanActivityText(path), pathDetailBytes).text;
       if (
         update.rawInput &&
         typeof update.rawInput === "object" &&
@@ -261,7 +268,7 @@ export class AcpToolModel {
     }
     if (update.rawOutput !== undefined) {
       const fallback = rawFallback(update.rawOutput);
-      if (fallback) event.rawFallback = fallback;
+      if (fallback) event.rawFallback = update.activityCut ? { ...fallback, cut: true } : fallback;
       else delete event.rawFallback;
     }
     if (event.script && update.activityCut) event.script = { ...event.script, cut: true };

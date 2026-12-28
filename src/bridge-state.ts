@@ -6,8 +6,13 @@ import { join } from "node:path";
 
 import { validatePrivateStateDirectory, validatePrivateStateFileMetadata, ConfigurationError } from "./config.js";
 import { conversationKey, type ConversationIdentity } from "./conversation-identity.js";
-import { isStoredSnapshot } from "./session-snapshot.js";
-import type { ConversationRecord, ThreadConversationRecord } from "./session-store.js";
+import { isStoredSnapshot } from "./conversation-metadata.js";
+import {
+  copyThreadRecord,
+  retainLatestSnapshot,
+  type ConversationRecord,
+  type ThreadConversationRecord,
+} from "./session-store.js";
 import type { DiagnosticSink } from "./diagnostics.js";
 import type { AcpSessionId } from "./acp-client.js";
 import { closeQuietly, unlinkQuietly } from "./file-utils.js";
@@ -362,23 +367,19 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
     if (record.kind === "room") {
       return this.setSessionMapping(record.roomId, record.sessionId);
     }
-    const accepted = { ...record, ...(record.snapshot ? { snapshot: Object.freeze({ ...record.snapshot }) } : {}) };
+    const accepted = copyThreadRecord(record);
     return this.#enqueue(async () => {
       const current = this.#state;
       const key = conversationKey(accepted);
       const existing = current?.threads.get(key);
-      if (existing?.snapshot && !accepted.snapshot) accepted.snapshot = existing.snapshot;
-      if (
-        existing !== undefined &&
-        existing.sessionId === accepted.sessionId &&
-        existing.snapshot?.revision === accepted.snapshot?.revision
-      ) {
+      const updated = retainLatestSnapshot(accepted, existing);
+      if (existing && existing.sessionId === updated.sessionId && existing.snapshot === updated.snapshot) {
         return false;
       }
       const next: InternalState = {
         initialized: current?.initialized ?? false,
         sessions: new Map(current?.sessions ?? []),
-        threads: new Map(current?.threads ?? []).set(key, accepted),
+        threads: new Map(current?.threads ?? []).set(key, updated),
         completedEventIds: cloneCompletedEventIds(current?.completedEventIds),
       };
       await this.#persist(next);

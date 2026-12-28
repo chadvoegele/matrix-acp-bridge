@@ -1,10 +1,10 @@
 import type { BridgeStateStore } from "./bridge-state.js";
-import { reservedSessionBytes, type MatrixOutputRouting } from "./matrix-message-content.js";
+import { matrixHtmlEditContentBytes, measureSessionField, type MatrixOutputRouting } from "./matrix-message-content.js";
 import type { ConversationIdentity } from "./conversation-identity.js";
 import type { SessionStore } from "./session-store.js";
 import { isRecord } from "./object-validation.js";
 
-export interface SessionSnapshot {
+export interface ConversationMetadataSnapshot {
   readonly version: 1;
   readonly revision: number;
   readonly status: "active" | "idle" | "unknown" | "rejected";
@@ -12,7 +12,30 @@ export interface SessionSnapshot {
   readonly summary: string;
 }
 
-function excerpt(text: string, limit: number): string {
+const titleLimit = 80;
+const summaryLimit = 180;
+
+const snapshotOverhead = measureSessionField({
+  version: 1,
+  revision: Number.MAX_SAFE_INTEGER,
+  status: "active",
+  title: "",
+  summary: "",
+});
+
+function measureJsonText(text: string): number {
+  return Buffer.byteLength(JSON.stringify(text)) - 2;
+}
+
+export function reserveSessionBytes(routing: MatrixOutputRouting, limit: number): number {
+  if (!routing.threadRootEventId) return 0;
+  const base = matrixHtmlEditContentBytes({ ...routing, body: "", formattedBody: "" });
+  const worst = snapshotOverhead + measureJsonText("\u0000".repeat(titleLimit + summaryLimit));
+  // Keep at least two thirds of a tight edit budget for the reply and its fallback.
+  return Math.min(worst, Math.max(0, Math.floor((limit - base) / 3)));
+}
+
+function takeExcerpt(text: string, limit: number): string {
   let result = "";
   for (const point of text.trim()) {
     if (limit-- === 0) break;
@@ -22,44 +45,38 @@ function excerpt(text: string, limit: number): string {
 }
 
 function fitFields(title: string, summary: string, budget: number): [string, string] {
-  const cost = (text: string) => Buffer.byteLength(JSON.stringify(text)) - 2;
-  const overhead =
-    Buffer.byteLength(
-      JSON.stringify({
-        "me.voegele.acp.session": {
-          version: 1,
-          revision: Number.MAX_SAFE_INTEGER,
-          status: "active",
-          title: "",
-          summary: "",
-        },
-      }),
-    ) - 1;
-  const available = budget - overhead;
-  if (cost(title) + cost(summary) <= available) return [title, summary];
-  const trim = (text: string, bytes: number) => {
-    let result = "";
-    for (const point of text) {
-      bytes -= cost(point);
-      if (bytes < 0) break;
-      result += point;
-    }
-    return result.trimEnd();
-  };
-  const shortTitle = trim(title, available - cost([...summary][0] ?? ""));
+  const available = budget - snapshotOverhead;
+  if (measureJsonText(title) + measureJsonText(summary) <= available) return [title, summary];
+  const shortTitle = trimJsonText(title, available - measureJsonText([...summary][0] ?? ""));
   if (!shortTitle) return [title, summary];
-  return [shortTitle, trim(summary, available - cost(shortTitle))];
+  return [shortTitle, trimJsonText(summary, available - measureJsonText(shortTitle))];
 }
 
-function promptTitle(prompt: string): string {
-  return excerpt(prompt.trimStart().split(/\r|\n/u, 1)[0] ?? "", 80) || "Untitled conversation";
+function trimJsonText(text: string, bytes: number): string {
+  let result = "";
+  for (const point of text) {
+    bytes -= measureJsonText(point);
+    if (bytes < 0) break;
+    result += point;
+  }
+  return result.trimEnd();
 }
 
-export function rejectedSnapshot(prompt: string, reason: string): SessionSnapshot {
-  return { version: 1, revision: 1, status: "rejected", title: promptTitle(prompt), summary: excerpt(reason, 180) };
+function getPromptTitle(prompt: string): string {
+  return takeExcerpt(prompt.trimStart().split(/\r|\n/u, 1)[0] ?? "", titleLimit) || "Untitled conversation";
 }
 
-export function isStoredSnapshot(value: unknown): value is SessionSnapshot {
+export function createRejectedSnapshot(prompt: string, reason: string): ConversationMetadataSnapshot {
+  return Object.freeze({
+    version: 1,
+    revision: 1,
+    status: "rejected",
+    title: getPromptTitle(prompt),
+    summary: takeExcerpt(reason, summaryLimit),
+  });
+}
+
+export function isStoredSnapshot(value: unknown): value is ConversationMetadataSnapshot {
   return (
     isRecord(value) &&
     Object.keys(value).length === 5 &&
@@ -70,10 +87,10 @@ export function isStoredSnapshot(value: unknown): value is SessionSnapshot {
     (value.status === "active" || value.status === "idle" || value.status === "unknown") &&
     typeof value.title === "string" &&
     !!value.title.trim() &&
-    [...value.title].length <= 80 &&
+    [...value.title].length <= titleLimit &&
     typeof value.summary === "string" &&
     !!value.summary.trim() &&
-    [...value.summary].length <= 180
+    [...value.summary].length <= summaryLimit
   );
 }
 
@@ -85,10 +102,8 @@ interface ThreadStorage {
 }
 
 /** One thread, independent of whether the agent can reload its ACP session. */
-export class ThreadSnapshots {
-  #current: SessionSnapshot | undefined;
-
-  #explicitSummary = false;
+export class ConversationMetadata {
+  #current: ConversationMetadataSnapshot | undefined;
 
   #onChange: (() => void) | undefined;
 
@@ -97,9 +112,9 @@ export class ThreadSnapshots {
     routing: MatrixOutputRouting,
     limit: number,
     { sessions, state, loadSession, onFailure }: ThreadStorage,
-  ): ThreadSnapshots {
+  ): ConversationMetadata {
     const previous = state?.getConversationRecord(identity) ?? sessions.getConversationRecord(identity);
-    return new ThreadSnapshots(
+    return new ConversationMetadata(
       previous?.kind === "thread" ? previous.snapshot : undefined,
       async (snapshot) => {
         try {
@@ -111,19 +126,19 @@ export class ThreadSnapshots {
           onFailure();
         }
       },
-      reservedSessionBytes(routing, limit),
+      reserveSessionBytes(routing, limit),
     );
   }
 
   #ready = Promise.resolve();
 
-  readonly #save: (snapshot: SessionSnapshot) => Promise<void>;
+  readonly #save: (snapshot: ConversationMetadataSnapshot) => Promise<void>;
 
   readonly #budget: number;
 
   constructor(
-    previous: SessionSnapshot | undefined,
-    save: (snapshot: SessionSnapshot) => Promise<void>,
+    previous: ConversationMetadataSnapshot | undefined,
+    save: (snapshot: ConversationMetadataSnapshot) => Promise<void>,
     budget = Infinity,
   ) {
     this.#budget = budget;
@@ -131,7 +146,7 @@ export class ThreadSnapshots {
     this.#save = save;
   }
 
-  get current(): SessionSnapshot | undefined {
+  get current(): ConversationMetadataSnapshot | undefined {
     return this.#current;
   }
 
@@ -142,7 +157,7 @@ export class ThreadSnapshots {
     };
   }
 
-  async persisted(): Promise<SessionSnapshot | undefined> {
+  async persisted(): Promise<ConversationMetadataSnapshot | undefined> {
     for (;;) {
       const snapshot = this.#current;
       await this.#ready;
@@ -150,42 +165,36 @@ export class ThreadSnapshots {
     }
   }
 
-  start(prompt: string): Promise<void> {
-    this.#explicitSummary = false;
+  startTurn(prompt: string): Promise<void> {
     this.#change(
       "active",
-      this.#current?.title ?? promptTitle(prompt),
-      this.#current?.summary ?? excerpt(`Prompt: ${prompt.trim()}`, 180),
+      this.#current?.title ?? getPromptTitle(prompt),
+      this.#current?.summary ?? takeExcerpt(`Prompt: ${prompt.trim()}`, summaryLimit),
     );
     return this.#ready;
   }
 
-  finish(pendingAnswer = ""): Promise<void> {
+  finishTurn(pendingAnswer = ""): Promise<void> {
     if (this.#current?.status === "active") {
-      this.answer(pendingAnswer);
+      this.updateAnswer(pendingAnswer);
       this.#change("idle", this.#current.title, this.#current.summary);
     }
     return this.#ready;
   }
 
-  answer(text: string): void {
+  updateAnswer(text: string): void {
     const previous = this.#current;
-    if (!previous || this.#explicitSummary || !text.trim()) return;
-    this.#change(previous.status, previous.title, excerpt(`Answer: ${text.trim()}`, 180));
+    if (!previous || !text.trim()) return;
+    this.#change(previous.status, previous.title, takeExcerpt(`Answer: ${text.trim()}`, summaryLimit));
   }
 
-  metadata(title?: string, summary?: string): void {
+  updateTitle(title: string): void {
     const previous = this.#current;
-    if (!previous) return;
-    if (summary?.trim()) this.#explicitSummary = true;
-    this.#change(
-      previous.status,
-      excerpt(title ?? "", 80) || previous.title,
-      excerpt(summary ?? "", 180) || previous.summary,
-    );
+    if (!previous || !title.trim()) return;
+    this.#change(previous.status, takeExcerpt(title, titleLimit), previous.summary);
   }
 
-  #change(status: SessionSnapshot["status"], title: string, summary: string): void {
+  #change(status: ConversationMetadataSnapshot["status"], title: string, summary: string): void {
     const previous = this.#current;
     [title, summary] = fitFields(title, summary, this.#budget);
     if (previous?.status === status && previous.title === title && previous.summary === summary) return;

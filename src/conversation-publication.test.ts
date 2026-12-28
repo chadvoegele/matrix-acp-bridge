@@ -6,7 +6,7 @@ import {
   type MatrixOutputPublication,
   type PublicationFailure,
 } from "./conversation-publication.js";
-import { ThreadSnapshots } from "./session-snapshot.js";
+import { ConversationMetadata } from "./conversation-metadata.js";
 import { matrixHtmlContentBytes } from "./matrix-message-content.js";
 import { matrixHtml, type MatrixSafeHtml } from "./matrix-html.js";
 import { MatrixDelivery } from "./matrix-delivery.js";
@@ -66,19 +66,19 @@ void test("metadata waits for persistence and coalesces with live edits racing a
   const sending = createGate();
   const releaseSend = createGate();
   const saved: number[] = [];
-  const snapshots = new ThreadSnapshots(undefined, async ({ revision }) => {
+  const metadata = new ConversationMetadata(undefined, async ({ revision }) => {
     if (revision === 2) {
       saving.release();
       await releaseSave.promise;
     }
     saved.push(revision);
   });
-  await snapshots.start("Root");
+  await metadata.startTurn("Root");
   const calls: MatrixOutputPublication[] = [];
   const queue = new ConversationPublication({
     maximumPending: 4,
     maxMatrixMessageBytes: 4096,
-    snapshots,
+    metadata,
     routing: { threadRootEventId: "$root" },
     onFailure: (reason) => assert.fail(reason),
     publish: async (_, message) => {
@@ -92,18 +92,18 @@ void test("metadata waits for persistence and coalesces with live edits racing a
   });
   queue.messages.flush("a", [createPart("old")]);
   await queue.waitForIdle();
-  queue.metadata("First");
+  queue.updateTitle("First");
   await saving.promise;
-  queue.answer("new");
+  queue.updateAnswer("new");
   queue.messages.flush("a", [createPart("new")]);
   await Promise.resolve();
   assert.deepEqual(saved, [1]);
   assert.equal(calls.length, 1);
   releaseSave.release();
   await sending.promise;
-  queue.metadata("Late");
-  queue.metadata("Late");
-  await snapshots.finish("new");
+  queue.updateTitle("Late");
+  queue.updateTitle("Late");
+  await metadata.finishTurn("new");
   releaseSend.release();
   await queue.waitForIdle();
   assert.deepEqual(saved, [1, 2, 3, 4, 5]);
@@ -122,7 +122,7 @@ void test("metadata waits for persistence and coalesces with live edits racing a
   await queue.waitForIdle();
   assert.equal(calls.at(-1)?.snapshot, undefined);
   queue.stop();
-  snapshots.metadata("Detached");
+  metadata.updateTitle("Detached");
   assert.equal(queue.pendingCount, 0);
 });
 

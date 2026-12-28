@@ -5,7 +5,7 @@ import { z } from "zod";
 import { AcpToolModel } from "./acp-activity.js";
 import { normalizeAcpUpdateNotification } from "./acp-activity-update.js";
 import { renderActivityCard, renderActivitySnapshot } from "./acp-activity-rendering.js";
-import { activitySnapshot, type ActivitySnapshot } from "./activity-snapshot.js";
+import { createActivitySnapshot, type ActivitySnapshot } from "./activity-snapshot.js";
 import { matrixHtmlContent, matrixHtmlEditContentBytes, type MatrixHtmlBody } from "./matrix-message-content.js";
 
 const schema = createRequire(import.meta.url)("@agentclientprotocol/sdk/schema/schema.json") as {
@@ -136,20 +136,20 @@ void test("explicit clears replace arrays without changing earlier snapshots or 
 void test("omit the entire extension for mixed, duplicate, invalid and incomplete cards", () => {
   const model = new AcpToolModel();
   const first = model.accept(start)!;
-  assert.equal(activitySnapshot([]), undefined);
-  assert.equal(activitySnapshot([first, first]), undefined);
-  assert.equal(activitySnapshot([first, { type: "thought", text: "private", cut: false }]), undefined);
+  assert.equal(createActivitySnapshot([]), undefined);
+  assert.equal(createActivitySnapshot([first, first]), undefined);
+  assert.equal(createActivitySnapshot([first, { type: "thought", text: "private", cut: false }]), undefined);
   const second = model.accept({ ...start, toolCallId: "second", status: "unknown" })!;
-  assert.equal(activitySnapshot(model.events), undefined);
+  assert.equal(createActivitySnapshot(model.events), undefined);
   model.accept({
     ...patch,
     toolCallId: "second",
     status: "pending",
     content: [{ type: "diff", path: "file", newText: "new" }],
   });
-  assert.equal(activitySnapshot(model.events), undefined);
+  assert.equal(createActivitySnapshot(model.events), undefined);
   model.accept({ ...patch, toolCallId: "second", content: [], locations: [] });
-  assert.equal(activitySnapshot([first, second])?.updates.length, 2);
+  assert.equal(createActivitySnapshot([first, second])?.updates.length, 2);
 });
 
 function text(value: string) {
@@ -195,6 +195,27 @@ void test("unsupported blocks truncate only their call until replacement, includ
   }
   const replaced = edit({ content: [text("complete")] });
   assert.doesNotMatch(JSON.stringify(replaced), /truncated/);
+});
+
+void test("location truncation survives content changes and clears independently of private data", () => {
+  const model = new AcpToolModel();
+  model.accept(start);
+  const applyPatch = (fields: object) => {
+    const update = normalizeAcpUpdateNotification({
+      sessionId: "s",
+      update: { sessionUpdate: "tool_call_update", toolCallId: "read", ...fields },
+    });
+    assert.ok(update?.kind === "tool_call_update");
+    model.accept(update);
+    const card = renderActivityCard({ events: model.events, collapsed: false }, 8192, measure);
+    checkPublishedCard(card, false, 8192);
+    return card.activity!.updates[0]!;
+  };
+  const locations = Array.from({ length: 33 }, () => ({ path: "file" }));
+  assert.equal(applyPatch({ locations }).locations?.length, 32);
+  assert.ok(applyPatch({ content: [text("result")] })._meta);
+  assert.equal(applyPatch({ locations: [] })._meta, undefined);
+  assert.equal(applyPatch({ rawInput: Array.from({ length: 33 }, () => "private") })._meta, undefined);
 });
 
 void test("bounded edits retain tool identity, flag clipped details and omit oversized identities", () => {

@@ -412,6 +412,47 @@ void test("daemon automatically advertises allowed rooms and reconciles routing 
   }
 });
 
+void test("v12 additional creators can advertise without a power-level event", async () => {
+  const { client, writes } = discoveryClient();
+  const sdk: MatrixSdkClientLike = client;
+  sdk.roomState = async () => [
+    { type: "m.room.create", sender: ALICE, content: { room_version: "12", additional_creators: [BRIDGE_USER_ID] } },
+  ];
+  const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "token", { client });
+  await adapter.start();
+  assert.deepEqual(writes, [[ROOM_ID, discoveryType, threadAd, BRIDGE_USER_ID]]);
+  await adapter.stop();
+});
+
+void test("stopping intake cancels a discovery retry waiting on state and its queued successor", async () => {
+  const { client, settings, writes } = discoveryClient();
+  const adapter = createMatrixClientAdapter(CONFIG, "token", { client });
+  await adapter.start();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  const sdk: MatrixSdkClientLike = client;
+  const readState = client.roomState.bind(client);
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  let reads = 0;
+  sdk.roomState = async (roomId) => {
+    reads++;
+    await gate;
+    return readState(roomId);
+  };
+  settings.power = 50;
+  for (let index = 0; index < 2; index++)
+    client.emit(SDK_ROOM_STATE, event({ type: "m.room.power_levels", stateKey: "" }));
+  assert.equal(reads, 1);
+  adapter.stopIntake();
+  release();
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  assert.equal(reads, 1);
+  assert.deepEqual(writes, []);
+  await adapter.stop();
+});
+
 void test("validated state wins over a stale advertisement in the SDK timeline", async () => {
   const { client, settings, writes } = discoveryClient();
   settings.power = 50;

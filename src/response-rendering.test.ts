@@ -23,6 +23,36 @@ const LIMITS = {
   maxMatrixMessageBytes: 128,
 };
 
+void test("a tight session envelope cannot crowd out the actual threaded response", () => {
+  const threadRootEventId = "$root";
+  const snapshot = {
+    version: 1,
+    revision: 1,
+    status: "rejected",
+    title: "A".repeat(80),
+    summary: RESPONSE_TEXT.oversized,
+  } as const;
+  const maxMatrixMessageBytes = matrixHtmlContentBytes({
+    threadRootEventId,
+    snapshot,
+    body: "",
+    formattedBody: "<p></p>",
+  });
+  const request = {
+    ...LIMITS,
+    roomId: ROOM_ID,
+    inboundEventId: EVENT_ID,
+    threadRootEventId,
+    snapshot,
+    outcome: { kind: "oversized" } as const,
+  };
+  const parts = renderMatrixResponse({ ...request, maxMatrixMessageBytes });
+  assert.equal(parts.map((part) => removePrefix(part.content.body)).join(""), RESPONSE_TEXT.oversized);
+  assert.ok(parts.every((part) => !part.snapshot));
+  const enriched = renderMatrixResponse({ ...request, maxMatrixMessageBytes: maxMatrixMessageBytes + 80 });
+  assert.ok(enriched.every((part) => part.snapshot === snapshot));
+});
+
 void test("steering notices budget full threaded content and retain event identity across split retries", () => {
   const routing = {
     threadRootEventId: `$${"r".repeat(100)}:example.org`,

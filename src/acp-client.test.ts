@@ -220,7 +220,7 @@ function steer(client: AcpClient, sessionId: string, text: string, timeoutMs = 1
   return client.steer(sessionId, text, timeoutMs);
 }
 
-void test("session info keeps public title and summary through SDK validation only", async () => {
+void test("SDK session info accepts standard titles and ignores nonstandard summaries", async () => {
   const input = createFakeInput();
   const output = createFakeOutput();
   const client = newClient(input, output);
@@ -231,7 +231,9 @@ void test("session info keeps public title and summary through SDK validation on
   for (const fields of [
     { title: "Title" },
     { summary: "Short" },
+    { title: "Renamed", summary: "Private", _meta: { summary: "Old", pidAcp: { summary: "Nested" } } },
     { _meta: { summary: "Later", private: "discard" } },
+    { _meta: { pidAcp: { summary: "Nested", private: "discard" } } },
   ]) {
     input.push(
       rpcNotification("session/update", { sessionId, update: { sessionUpdate: "session_info_update", ...fields } }),
@@ -240,8 +242,7 @@ void test("session info keeps public title and summary through SDK validation on
   await new Promise((resolve) => setImmediate(resolve));
   assert.deepEqual(updates, [
     { sessionId, kind: "session_info_update", title: "Title" },
-    { sessionId, kind: "session_info_update", summary: "Short" },
-    { sessionId, kind: "session_info_update", summary: "Later" },
+    { sessionId, kind: "session_info_update", title: "Renamed" },
   ]);
   await client.close();
 });

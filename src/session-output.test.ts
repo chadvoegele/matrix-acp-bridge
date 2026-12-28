@@ -5,7 +5,7 @@ import type { AcpUpdate } from "./acp-activity-update.js";
 import { ConversationPublication } from "./conversation-publication.js";
 import type { MatrixOutputPublication } from "./conversation-publication.js";
 import { SessionOutput } from "./session-output.js";
-import { ThreadSnapshots } from "./session-snapshot.js";
+import { ConversationMetadata } from "./conversation-metadata.js";
 import { matrixHtmlEditContentBytes } from "./matrix-message-content.js";
 import { FakeClock } from "./test-support/fake-clock.js";
 
@@ -71,12 +71,12 @@ function createFixture(maxRetainedEvents = 20, routing = {}) {
 void test("combined edit budget splits tools and an older card can publish the latest revision once", async () => {
   const calls: MatrixOutputPublication[] = [];
   const routing = { threadRootEventId: "$root" };
-  const snapshots = new ThreadSnapshots(undefined, async () => {});
-  await snapshots.start("Root");
+  const metadata = new ConversationMetadata(undefined, async () => {});
+  await metadata.startTurn("Root");
   const maxMatrixMessageBytes = 32_768;
   const queue = new ConversationPublication({
     routing,
-    snapshots,
+    metadata,
     maxMatrixMessageBytes,
     maximumPending: 10,
     onFailure: (reason) => assert.fail(reason),
@@ -110,12 +110,13 @@ void test("combined edit budget splits tools and an older card can publish the l
     [["one"], ["two"]],
   );
   const count = calls.length;
-  snapshots.metadata("😀".repeat(80), "\u0001".repeat(180));
+  metadata.updateTitle("😀".repeat(80));
+  metadata.updateAnswer("\u0001".repeat(180));
   output.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "one", status: "completed" });
   await queue.waitForIdle();
   assert.equal(calls.length, count + 1);
   assert.equal(calls.at(-1)?.targetEventId, "$event-1");
-  assert.equal(calls.at(-1)?.snapshot, snapshots.current);
+  assert.equal(calls.at(-1)?.snapshot, metadata.current);
   assert.equal(calls.at(-1)?.activity?.updates[0]?.status, "completed");
   assert.ok(calls.every((message) => matrixHtmlEditContentBytes({ ...routing, ...message }) <= maxMatrixMessageBytes));
 });

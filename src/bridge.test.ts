@@ -2771,7 +2771,7 @@ void test("encrypted thread budgets preserve Markdown source and both fields on 
   const turn = bridge.handleTimelineEvent({ ...event("$root"), isPlaintext: false, isEncrypted: true });
   await waitFor(() => pending.size === 1);
   const sessionId = acp.promptCalls[0]!.sessionId;
-  acp.emit({ sessionId, kind: "session_info_update", title: "😀".repeat(80), summary: "界".repeat(180) });
+  acp.emit({ sessionId, kind: "session_info_update", title: "😀".repeat(80) });
   const source = '**Quoted** "<&😀>"\n\n'.repeat(800);
   acp.emit({ sessionId, kind: "agent_message_chunk", messageId: "answer", text: source });
   acp.emit({
@@ -2888,14 +2888,12 @@ void test("thread snapshots serialize idle and late metadata edits with the late
   await waitFor(() => matrix.html.at(-1)?.snapshot?.status === "idle");
   acp.emit({ sessionId, kind: "session_info_update", title: "Late title" });
   await waitFor(() => matrix.html.at(-1)?.snapshot?.title === "Late title");
-  acp.emit({ sessionId, kind: "session_info_update", title: " ", summary: "Public summary" });
-  await waitFor(() => matrix.html.at(-1)?.snapshot?.summary === "Public summary");
   assert.deepEqual(matrix.html.at(-1)?.snapshot, {
     version: 1,
-    revision: 6,
+    revision: 5,
     status: "idle",
     title: "Late title",
-    summary: "Public summary",
+    summary: "Answer: Public question?",
   });
   assert.ok(
     matrix.html

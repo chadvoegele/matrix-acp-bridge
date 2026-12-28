@@ -1,4 +1,4 @@
-import type { SessionSnapshot } from "./session-snapshot.js";
+import type { ConversationMetadataSnapshot } from "./conversation-metadata.js";
 import type { MatrixRoomId } from "./matrix-client.js";
 import type { AcpSessionId } from "./acp-client.js";
 import { conversationKey, type ConversationIdentity } from "./conversation-identity.js";
@@ -11,11 +11,26 @@ export interface SessionRecord {
 
 export type ThreadConversationRecord = Extract<ConversationIdentity, { kind: "thread" }> & {
   readonly sessionId?: AcpSessionId;
-  readonly snapshot?: SessionSnapshot;
+  readonly snapshot?: ConversationMetadataSnapshot;
 };
 
 export type ConversationRecord =
   (Extract<ConversationIdentity, { kind: "room" }> & { readonly sessionId: AcpSessionId }) | ThreadConversationRecord;
+
+export function copyThreadRecord(record: ThreadConversationRecord): ThreadConversationRecord {
+  const { snapshot } = record;
+  if (!snapshot || Object.isFrozen(snapshot)) return { ...record };
+  return { ...record, snapshot: Object.freeze({ ...snapshot }) };
+}
+
+export function retainLatestSnapshot(
+  record: ThreadConversationRecord,
+  existing?: ConversationRecord,
+): ThreadConversationRecord {
+  const previous = existing?.kind === "thread" ? existing.snapshot : undefined;
+  if (previous && previous.revision >= (record.snapshot?.revision ?? 0)) return { ...record, snapshot: previous };
+  return record;
+}
 
 export interface SessionStore {
   get(roomId: MatrixRoomId): SessionRecord | undefined;
@@ -66,7 +81,13 @@ export class InMemorySessionStore implements SessionStore {
   }
 
   setConversationRecord(record: ConversationRecord): void {
-    this.#conversations.set(conversationKey(record), { ...record });
+    const key = conversationKey(record);
+    if (record.kind === "room") {
+      this.#conversations.set(key, { ...record });
+      return;
+    }
+    const accepted = copyThreadRecord(record);
+    this.#conversations.set(key, retainLatestSnapshot(accepted, this.#conversations.get(key)));
   }
 
   resetConversation(identity: ConversationIdentity): boolean {

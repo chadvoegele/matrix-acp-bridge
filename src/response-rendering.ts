@@ -5,7 +5,7 @@ import type { AcpOutcome, AcpStopReason } from "./acp-client.js";
 import {
   matrixHtmlContentBytes,
   matrixTextContent,
-  replySession,
+  getReplySession,
   type MatrixOutputRouting,
 } from "./matrix-message-content.js";
 import { renderMatrixMultipartText, renderMatrixText } from "./matrix-text-rendering.js";
@@ -471,7 +471,7 @@ function renderFromRequest(request: RenderMatrixResponseRequest): RenderedMatrix
 
   const normalized = normalizeResponseText(request.outcome, request.maxOutputBytes);
   const routing: MatrixOutputRouting = {
-    ...replySession(request, request.snapshot, request.maxMatrixMessageBytes),
+    ...getReplySession(request, request.maxMatrixMessageBytes),
     ...(request.threadRootEventId === undefined ? {} : { threadRootEventId: request.threadRootEventId }),
     ...(request.threadInReplyToEventId === undefined ? {} : { threadInReplyToEventId: request.threadInReplyToEventId }),
   };
@@ -487,7 +487,15 @@ function renderFromRequest(request: RenderMatrixResponseRequest): RenderedMatrix
   const measurePart = threaded
     ? (body: string): number => matrixHtmlContentBytes({ ...renderPart(body), ...routing })
     : utf8ByteLength;
-  const bodies = splitMatrixResponseText(normalized.text, request.maxMatrixMessageBytes, measure, measurePart);
+  let bodies: string[];
+  try {
+    bodies = splitMatrixResponseText(normalized.text, request.maxMatrixMessageBytes, measure, measurePart);
+  } catch (error) {
+    // An empty envelope can fit even when the multipart prefix and first character cannot.
+    if (!(error instanceof RangeError) || !routing.snapshot) throw error;
+    const { snapshot: _snapshot, ...withoutSnapshot } = request;
+    return renderFromRequest(withoutSnapshot);
+  }
   const partCount = bodies.length;
 
   return bodies.map((body, index) => {

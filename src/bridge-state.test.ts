@@ -559,6 +559,51 @@ void test("room pruning removes all thread identities while no-load startup disc
   });
 });
 
+void test("both stores reuse frozen snapshots while isolating the outer record", async () => {
+  await withStateDir(async (stateDir) => {
+    const snapshot = Object.freeze({
+      version: 1,
+      revision: 1,
+      status: "active",
+      title: "Root",
+      summary: "Prompt: Root",
+    } as const);
+    for (const store of [new InMemorySessionStore(), await openStore(stateDir)]) {
+      const record = { ...THREAD_ONE, sessionId: "initial", snapshot };
+      await store.setConversationRecord(record);
+      record.sessionId = "changed";
+      const stored = store.getConversationRecord(THREAD_ONE);
+      assert.ok(stored?.kind === "thread");
+      assert.equal(stored.sessionId, "initial");
+      assert.strictEqual(stored.snapshot, snapshot);
+    }
+  });
+});
+
+void test("session updates retain the latest snapshot; no-load startup retains only allowed threads with snapshots", async () => {
+  await withStateDir(async (stateDir) => {
+    const store = await openStore(stateDir);
+    const snapshot = { version: 1, revision: 3, status: "idle", title: "Root", summary: "Public" } as const;
+    const input = { ...snapshot, title: "Root" };
+    const pending = store.setConversationRecord({ ...THREAD_ONE, snapshot: input });
+    assert.equal(Object.isFrozen(input), false);
+    input.title = "changed";
+    await pending;
+    await store.setConversationRecord({ ...THREAD_ONE, sessionId: "mapped" });
+    assert.equal(
+      await store.setConversationRecord({ ...THREAD_ONE, sessionId: "mapped", snapshot: { ...snapshot, revision: 2 } }),
+      false,
+    );
+    await store.setConversationRecord({ ...THREAD_OTHER_ROOM, snapshot });
+    await store.setConversationRecord(THREAD_TWO);
+    assert.equal(await store.discardSessionMappings([ROOM_ONE]), true);
+    assert.equal(await store.discardSessionMappings([ROOM_ONE]), false);
+    const reopened = await openStore(stateDir);
+    assert.deepEqual(reopened.getConversationRecords(), [{ ...THREAD_ONE, snapshot }]);
+    assert.ok(Object.isFrozen(reopened.getSnapshot().threadRecords[0]?.snapshot));
+  });
+});
+
 void test("state snapshots and accepted thread operations do not share mutable record objects", async () => {
   await withStateDir(async (stateDir) => {
     const store = await openStore(stateDir);
@@ -596,6 +641,7 @@ void test("strict thread schema rejects unexpected fields, malformed records and
     [{ ...record, sessionId: "" }],
     [{ ...record, sessionId: null }],
     [{ ...record, sessionId: "secret\nvalue" }],
+    [{ ...record, snapshot: { title: "secret" } }],
     [{ ...record, extra: "secret" }],
     [record, { ...record, sessionId: "duplicate" }],
   ];

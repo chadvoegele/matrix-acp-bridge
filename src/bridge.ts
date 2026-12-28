@@ -3,7 +3,7 @@ import { MatrixDelivery, type DeliveryOptions } from "./matrix-delivery.js";
 import { PromptPermits } from "./prompt-permits.js";
 import { createCancellationController } from "./cancellation.js";
 import { randomUUID } from "node:crypto";
-import { rejectedSnapshot, ThreadSnapshots } from "./session-snapshot.js";
+import { createRejectedSnapshot, ConversationMetadata } from "./conversation-metadata.js";
 import { SessionOutput } from "./session-output.js";
 import { ConversationPublication } from "./conversation-publication.js";
 import type { MatrixSafeHtml } from "./matrix-html.js";
@@ -109,7 +109,7 @@ interface RoomState {
 }
 
 interface ConversationState {
-  snapshots?: ThreadSnapshots;
+  metadata?: ConversationMetadata;
   readonly identity: ConversationIdentity;
   readonly room: RoomState;
   readonly waiting: MutableQueueEntry[];
@@ -704,7 +704,7 @@ export class BridgeCoordinator {
       const rejectedRoot = identity.kind === "thread" && inboundRouting.threadRootEventId === undefined;
       const reply =
         rejectedRoot && typeof event.content.body === "string"
-          ? { ...routing, snapshot: rejectedSnapshot(event.content.body, admission.response.text) }
+          ? { ...routing, snapshot: createRejectedSnapshot(event.content.body, admission.response.text) }
           : routing;
       await this.#deliverDescriptor(roomId, eventId, { kind: "oversized" }, reply);
       return;
@@ -1093,53 +1093,32 @@ export class BridgeCoordinator {
         return;
       }
 
-      if (run.entry.kind === "reset") {
-        try {
-          // Commit the durable deletion before changing the live view.  A
-          // failed replacement is fatal, and must not make the coordinator
-          // look reset while the persisted mapping is still usable.
-          if (!(await this.#prepareSessionState())) return;
-          if (this.#loadSession) await this.#stateStore?.resetConversation(run.conversation.identity);
-          this.#sessionStore.resetConversation(run.conversation.identity);
-          if (run.conversation.sessionId !== undefined) {
-            this.#retireSessionRendering(run.conversation.sessionId);
-          }
-          run.conversation.sessionId = undefined;
-        } catch {
-          this.#triggerFatal({
-            code: "state",
-            message: "Private bridge state failure",
-          });
-          return;
-        }
-        this.#diagnostic("info", "room-context-reset", {
-          roomId: run.room.roomId,
-        });
-        if (!(await this.#completeTerminal(run.entry.terminalCompletion))) return;
-        await this.#deliverDescriptor(
-          run.room.roomId,
-          run.entry.event.eventId,
-          { kind: "reset" },
-          routingForEvent(run.entry.event),
-        );
+      if (!(await this.#prepareSessionState())) return;
+      const { conversation, entry } = run;
+      if (entry.kind === "reset") {
+        await this.#resetConversation(run);
         return;
       }
-
-      const { conversation, entry } = run;
       const { identity } = conversation;
       const routing = routingForEvent(entry.event);
       if (identity.kind === "thread") {
-        if (!(await this.#prepareSessionState())) return;
-        conversation.snapshots ??= ThreadSnapshots.open(identity, routing, this.#config.limits.maxMatrixMessageBytes, {
-          sessions: this.#sessionStore,
-          state: this.#stateStore,
-          loadSession: this.#loadSession,
-          onFailure: () => this.#triggerFatal({ code: "state", message: "Private bridge state failure" }),
-        });
-        await conversation.snapshots.start(identity.threadRootEventId === entry.event.eventId ? entry.event.body : "");
+        conversation.metadata ??= ConversationMetadata.open(
+          identity,
+          routing,
+          this.#config.limits.maxMatrixMessageBytes,
+          {
+            sessions: this.#sessionStore,
+            state: this.#stateStore,
+            loadSession: this.#loadSession,
+            onFailure: () => this.#triggerFatal({ code: "state", message: "Private bridge state failure" }),
+          },
+        );
+        await conversation.metadata.startTurn(
+          identity.threadRootEventId === entry.event.eventId ? entry.event.body : "",
+        );
         if (this.#fatal) return;
       }
-      const { snapshots } = conversation;
+      const { metadata } = conversation;
       let resolution: SessionResolution;
       let response: RenderableResponse | undefined;
       try {
@@ -1147,11 +1126,11 @@ export class BridgeCoordinator {
         if (resolution.session) response = await this.#promptConversation(run, resolution.session, entry.payload);
         else if (resolution.methodFailure) response = { kind: "error" };
       } finally {
-        if (snapshots) {
+        if (metadata) {
           const output = conversation.sessionId
             ? this.#renderingBySession.get(conversation.sessionId)?.output
             : undefined;
-          await snapshots.finish(output?.pendingAnswer);
+          await metadata.finishTurn(output?.pendingAnswer);
         }
       }
       if (
@@ -1165,11 +1144,27 @@ export class BridgeCoordinator {
       this.#stopTyping(run);
       if (!(await this.#completeTerminal(entry.terminalCompletion))) return;
       if (response.kind === "turn" && response.stopReason === "end_turn") return;
-      await this.#deliverDescriptor(run.room.roomId, entry.event.eventId, response, routing, snapshots);
+      await this.#deliverRunResponse(run, response);
     } finally {
       void this.#stopTyping(run);
       this.#finishRun(run);
     }
+  }
+
+  async #resetConversation({ conversation, entry, room }: ActiveRun): Promise<void> {
+    try {
+      // Commit the durable reset before changing the live view.
+      if (this.#loadSession) await this.#stateStore?.resetConversation(conversation.identity);
+      this.#sessionStore.resetConversation(conversation.identity);
+      if (conversation.sessionId !== undefined) this.#retireSessionRendering(conversation.sessionId);
+      conversation.sessionId = undefined;
+    } catch {
+      this.#triggerFatal({ code: "state", message: "Private bridge state failure" });
+      return;
+    }
+    this.#diagnostic("info", "room-context-reset", { roomId: room.roomId });
+    if (!(await this.#completeTerminal(entry.terminalCompletion))) return;
+    await this.#deliverDescriptor(room.roomId, entry.event.eventId, { kind: "reset" }, routingForEvent(entry.event));
   }
 
   async #promptConversation(
@@ -1226,9 +1221,9 @@ export class BridgeCoordinator {
     const generation = randomUUID();
     const cancellation = createCancellationController();
     let revision = 0;
-    const snapshots = conversation.snapshots;
+    const { metadata } = conversation;
     const queue = new ConversationPublication({
-      ...(snapshots ? { snapshots } : {}),
+      ...(metadata ? { metadata } : {}),
       maximumPending:
         this.#config.limits.maxActivityEventsPerMessage + this.#config.limits.maxQueuedTurnsPerConversation,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
@@ -1288,9 +1283,6 @@ export class BridgeCoordinator {
   }
 
   async #sessionForConversation(conversation: ConversationState): Promise<SessionResolution> {
-    if (!(await this.#prepareSessionState())) {
-      return { failureCode: "state" };
-    }
     if (conversation.sessionId !== undefined) {
       return { session: { sessionId: conversation.sessionId } };
     }
@@ -1382,18 +1374,6 @@ export class BridgeCoordinator {
       }
     }
     try {
-      if (
-        this.#loadSession &&
-        conversation.identity.kind === "thread" &&
-        this.#stateStore?.getConversationRecord(conversation.identity) === undefined
-      ) {
-        try {
-          await this.#stateStore?.setConversationRecord(conversation.identity);
-        } catch {
-          this.#triggerFatal({ code: "state", message: "Private bridge state failure" });
-          return { failureCode: "state" };
-        }
-      }
       const session = await this.#acp.createSession(sessionOptions(this.#config));
       if (isMethodError(session) && conversation.identity.kind === "thread") return { methodFailure: true };
       if (isFatalAcpOutcome(session)) {
@@ -1459,14 +1439,7 @@ export class BridgeCoordinator {
     }
     // The first affected event gets one best-effort generic response.  It is
     // deliberately attempted before the fatal state suppresses new output.
-    await this.#deliverDescriptor(
-      run.room.roomId,
-      run.entry.event.eventId,
-      { kind: "error" },
-      routingForEvent(run.entry.event),
-      run.conversation.snapshots,
-      { allowDuringStop: true, retry: false },
-    );
+    await this.#deliverRunResponse(run, { kind: "error" }, { allowDuringStop: true, retry: false });
     this.#triggerFatal({
       code: failureCode,
       message: "ACP session creation failed",
@@ -1680,10 +1653,26 @@ export class BridgeCoordinator {
     }
     const rendering = this.#renderingBySession.get(update.sessionId);
     if (update.kind === "session_info_update") {
-      rendering?.queue.metadata(update.title, update.summary);
+      rendering?.queue.updateTitle(update.title);
       return;
     }
     rendering?.output.accept(update);
+  }
+
+  async #deliverRunResponse(
+    { room, entry, conversation }: ActiveRun,
+    response: RenderableResponse,
+    options?: DeliveryOptions,
+  ): Promise<void> {
+    const snapshot = await conversation.metadata?.persisted();
+    const routing = routingForEvent(entry.event);
+    await this.#deliverDescriptor(
+      room.roomId,
+      entry.event.eventId,
+      response,
+      snapshot ? { ...routing, snapshot } : routing,
+      options,
+    );
   }
 
   async #deliverDescriptor(
@@ -1691,17 +1680,14 @@ export class BridgeCoordinator {
     inboundEventId: MatrixEventId,
     descriptor: RenderableResponse,
     routing: MatrixOutputRouting = {},
-    snapshots?: ThreadSnapshots,
     options: DeliveryOptions = {},
   ): Promise<void> {
-    const snapshot = snapshots ? await snapshots.persisted() : undefined;
     if ((this.#stopping || this.#fatal !== undefined) && !options.allowDuringStop) return;
     const parts = renderMatrixResponse({
       roomId,
       inboundEventId,
       outcome: descriptor,
       ...routing,
-      ...(snapshot ? { snapshot } : {}),
       maxOutputBytes: this.#config.limits.maxOutputBytes,
       maxMatrixMessageBytes: this.#config.limits.maxMatrixMessageBytes,
     });

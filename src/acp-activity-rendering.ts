@@ -7,7 +7,7 @@ import {
 } from "./acp-activity.js";
 import { OUTPUT_TRUNCATION_MARKER } from "./response-rendering.js";
 import { takeBytes } from "./bounded-text.js";
-import { activitySnapshot, type ActivitySnapshot } from "./activity-snapshot.js";
+import { createActivitySnapshot, type ActivitySnapshot } from "./activity-snapshot.js";
 import type { ActivityCard } from "./activity-card-collector.js";
 import { renderMatrixText } from "./matrix-text-rendering.js";
 import { escapeHtml } from "./html.js";
@@ -89,7 +89,7 @@ function thoughtParagraphs(value: string): string[] {
     .filter(Boolean);
 }
 
-function toolName(tool: DisplayToolCall, room?: AcpToolActivity): string {
+function getToolName(tool: DisplayToolCall, room?: AcpToolActivity): string {
   if (tool.title.toLowerCase() === "mcp" || /^mcp__[\w-]+$/iu.test(tool.title)) return "MCP";
   if (tool.kind === "execute") return "Execute";
   if (tool.kind === "read") return "Read";
@@ -100,7 +100,7 @@ function toolName(tool: DisplayToolCall, room?: AcpToolActivity): string {
   return "Tool";
 }
 
-function toolTitle(tool: DisplayToolCall, name: string, room?: AcpToolActivity): string {
+function formatToolTitle(tool: DisplayToolCall, name: string, room?: AcpToolActivity): string {
   const path = tool.locations?.[0]?.path ?? room?.path ?? tool.content?.find((item) => item.type === "diff")?.path;
   if (name === "MCP") {
     const server = /^mcp__([\w-]+)$/iu.exec(tool.title)?.[1];
@@ -161,7 +161,7 @@ function lineSegments(text: string, sign: "-" | "+", color: Color): { segments: 
   return { segments, cut: bounded.cut };
 }
 
-function resultFromContent(tool: DisplayToolCall, room?: AcpToolActivity): Output | undefined {
+function renderToolResult(tool: DisplayToolCall, room?: AcpToolActivity): Output | undefined {
   const blocks = tool.content ?? [];
   const display = room?.hasTerminal && blocks.length > 1 ? blocks.slice(0, -1) : blocks;
   if (display.length > 0) {
@@ -238,10 +238,10 @@ export function renderAcpActivity(event: AcpActivity, maxHtmlBytes = 32_768): Re
 }
 
 function renderTool(event: DisplayToolCall, maxHtmlBytes: number, room?: AcpToolActivity): RenderedAcpActivity {
-  const name = toolName(event, room);
+  const name = getToolName(event, room);
   const script = event.title === "mcpScript" || event.title === "codemode" ? room?.script : undefined;
   const isScript = script !== undefined;
-  const command = script?.text ?? (name === "Execute" ? event.title : toolTitle(event, name, room));
+  const command = script?.text ?? (name === "Execute" ? event.title : formatToolTitle(event, name, room));
   const previewSource = isScript ? command.replaceAll(/\s+/gu, " ").trim() : command;
   const boundedPreview = takeBytes(previewSource, ACTIVITY_TITLE_PREVIEW_BYTES);
   const previewCommand = boundedPreview.cut
@@ -256,7 +256,7 @@ function renderTool(event: DisplayToolCall, maxHtmlBytes: number, room?: AcpTool
     command,
     Math.min(ACTIVITY_TITLE_DETAIL_BYTES, Math.max(128, Math.floor(maxHtmlBytes / 3))),
   );
-  const output = resultFromContent(event, room);
+  const output = renderToolResult(event, room);
   const titleCut = titleDetail.cut || script?.cut || (event._meta && !output?.plain);
   const palette = statusPalette(event.status);
   const titleSummary = `${title}${titleCut ? " (truncated)" : ""}`;
@@ -326,16 +326,18 @@ export function renderActivityCard(
   measure: (rendered: RenderedAcpActivity) => number,
   threaded = true,
 ): RenderedAcpActivity {
+  const minDetailBytes = 16;
   const initialBudget = Math.max(64, Math.floor(maxMessageBytes / card.events.length));
+  const reduceBudget = (bytes: number) => Math.max(minDetailBytes, Math.floor(bytes * 0.7));
   let budget = initialBudget;
-  let activity = threaded ? activitySnapshot(card.events) : undefined;
+  let activity = threaded ? createActivitySnapshot(card.events) : undefined;
   while (activity) {
     const rendered = renderActivitySnapshot(activity, false);
     const folded = { ...rendered, formattedBody: foldCard(rendered.formattedBody, card.events.length) };
     if (measure(folded) <= maxMessageBytes) return card.collapsed ? folded : rendered;
-    if (budget <= 16) break;
-    budget = Math.max(16, Math.floor(budget * 0.7));
-    activity = activitySnapshot(card.events, budget);
+    if (budget <= minDetailBytes) break;
+    budget = reduceBudget(budget);
+    activity = createActivitySnapshot(card.events, budget);
   }
   budget = initialBudget;
   for (;;) {
@@ -351,7 +353,7 @@ export function renderActivityCard(
       const compact = { body, formattedBody: card.collapsed ? foldCard(plainHtml, entries.length) : plainHtml };
       if (measure(compact) <= maxMessageBytes) return compact;
     }
-    if (budget <= 16) throw new RangeError("activity card exceeds Matrix event size");
-    budget = Math.max(16, Math.floor(budget * 0.7));
+    if (budget <= minDetailBytes) throw new RangeError("activity card exceeds Matrix event size");
+    budget = reduceBudget(budget);
   }
 }

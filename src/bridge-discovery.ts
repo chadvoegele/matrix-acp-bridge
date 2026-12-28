@@ -16,13 +16,16 @@ export interface RoomStateEvent {
 type RoomState = readonly RoomStateEvent[];
 type Report = (level: "info" | "warn", event: string, fields: Record<string, string | number>) => void;
 
-function permission(state: RoomState, userId: string): { power: number; required: number } {
+function getPublicationPower(state: RoomState, userId: string): { power: number; required: number } {
   const levels = state.find((event) => event.type === powerLevels && event.state_key === "")?.content;
   const create = state.find((event) => event.type === "m.room.create");
   const creation = create?.content;
   const creator = create?.sender === userId;
-  if (!isRecord(levels)) return { power: creator ? 100 : 0, required: 50 };
-  const required = numberProperty(levels.events, advertisement) ?? numberProperty(levels, "state_default") ?? 50;
+  const defaultStatePower = 50;
+  const required =
+    numberProperty(isRecord(levels) ? levels.events : undefined, advertisement) ??
+    numberProperty(levels, "state_default") ??
+    defaultStatePower;
   if (
     isRecord(creation) &&
     creation.room_version === "12" &&
@@ -30,10 +33,15 @@ function permission(state: RoomState, userId: string): { power: number; required
   ) {
     return { power: Infinity, required };
   }
+  if (!isRecord(levels)) return { power: creator ? 100 : 0, required };
   return { power: numberProperty(levels.users, userId) ?? numberProperty(levels, "users_default") ?? 0, required };
 }
 
-function desiredChange(state: RoomState, config: MatrixConfig, roomId: string): Record<string, unknown> | undefined {
+function getAdvertisementChange(
+  state: RoomState,
+  config: MatrixConfig,
+  roomId: string,
+): Record<string, unknown> | undefined {
   const event = state.find((candidate) => candidate.type === advertisement && candidate.state_key === config.userId);
   const content = event?.sender === config.userId && isRecord(event.content) ? event.content : {};
   if (!config.allowedRooms.includes(roomId)) {
@@ -73,6 +81,10 @@ export class BridgeDiscovery {
     }
   }
 
+  stop(): void {
+    this.#pending.clear();
+  }
+
   retry(roomId: string): void {
     const status = this.#pending.get(roomId);
     if (status === "waiting") this.#schedule(roomId);
@@ -82,8 +94,13 @@ export class BridgeDiscovery {
   #schedule(roomId: string, initial?: RoomState): void {
     this.#pending.set(roomId, "writing");
     void this.#publish(roomId, initial)
-      .catch(() => {
-        this.report("warn", "bridge-discovery-failed", { roomId, action: "Check Matrix connectivity and restart" });
+      .catch((error: unknown) => {
+        if (!this.#pending.has(roomId)) return;
+        this.report("warn", "bridge-discovery-failed", {
+          roomId,
+          ...(isRecord(error) && typeof error.httpStatus === "number" ? { httpStatus: error.httpStatus } : {}),
+          action: "Check Matrix connectivity and restart",
+        });
       })
       .finally(() => {
         const status = this.#pending.get(roomId);
@@ -94,17 +111,18 @@ export class BridgeDiscovery {
 
   async #publish(roomId: string, initial?: RoomState): Promise<void> {
     const state = initial ?? (await this.client.roomState?.(roomId));
+    if (!this.#pending.has(roomId)) return;
     if (!state || !this.client.sendStateEvent || this.client.getRoom(roomId)?.getMyMembership() !== "join") {
       this.#pending.delete(roomId);
       return;
     }
-    const content = desiredChange(state, this.config, roomId);
+    const content = getAdvertisementChange(state, this.config, roomId);
     if (!content) {
       this.#pending.delete(roomId);
       return;
     }
     const { userId } = this.config;
-    const { power, required } = permission(state, userId);
+    const { power, required } = getPublicationPower(state, userId);
     const denied = {
       roomId,
       eventType: advertisement,

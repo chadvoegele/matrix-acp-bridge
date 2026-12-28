@@ -62,7 +62,7 @@ export class SessionOutput {
       sink: renderOutput(
         options.queue.messages,
         (content) => {
-          options.queue.answer(content.text);
+          options.queue.updateAnswer(content.text);
           return renderMatrixTextChunks(content.text, options.maxMatrixMessageBytes, measure);
         },
         () => options.queue.fail("delivery"),

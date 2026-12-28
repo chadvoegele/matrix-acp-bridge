@@ -48,6 +48,24 @@ void test("clear removes all in-memory state", () => {
   assert.deepEqual([...store.entries()], []);
 });
 
+void test("assigning and resetting an ACP session preserves the latest public thread snapshot", () => {
+  const store = new InMemorySessionStore();
+  const thread = { kind: "thread", roomId: "!one:example", threadRootEventId: "$root" } as const;
+  const snapshot = { version: 1, revision: 3, status: "active", title: "Root", summary: "Public" } as const;
+  const input = { ...snapshot, title: "Root" };
+  store.setConversationRecord({ ...thread, snapshot: input });
+  assert.equal(Object.isFrozen(input), false);
+  input.title = "Caller changed the source";
+  const stored = store.getConversationRecord(thread);
+  assert.ok(stored?.kind === "thread" && Object.isFrozen(stored.snapshot));
+  store.setConversationRecord({ ...thread, sessionId: "one" });
+  assert.deepEqual(store.getConversationRecord(thread), { ...thread, sessionId: "one", snapshot });
+  store.setConversationRecord({ ...thread, sessionId: "two", snapshot: { ...snapshot, revision: 2 } });
+  assert.deepEqual(store.getConversationRecord(thread), { ...thread, sessionId: "two", snapshot });
+  assert.ok(store.resetConversation(thread));
+  assert.deepEqual(store.getConversationRecord(thread), { ...thread, snapshot });
+});
+
 void test("room and thread records isolate roots and duplicate roots in different rooms", () => {
   const store = new InMemorySessionStore();
   const one = { kind: "thread", roomId: "!one:example", threadRootEventId: "$same" } as const;
