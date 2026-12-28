@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -124,6 +124,8 @@ void test("fixture waits allow asynchronous setup beyond a fixed 100 timer turns
 });
 
 class FakeMatrix implements MatrixClientAdapter {
+  recoverThreadMetadata?: NonNullable<MatrixClientAdapter["recoverThreadMetadata"]>;
+
   readonly sent: RenderedMatrixPart[] = [];
 
   readonly fatal = new Set<FatalErrorListener>();
@@ -3108,6 +3110,42 @@ void test("ordered thread reset and queue rejection leave other active threads a
   await bridge.stop();
 });
 
+void test("thread state writes only identity, resumable mapping and completions, never excerpts", async () => {
+  for (const loadSession of [false, true]) {
+    await withThreadState(async (_, stateDir) => {
+      const { homeserver, userId, deviceId } = config().matrix;
+      const operations: string[] = [];
+      const store = await openBridgeStateStore({
+        stateDir,
+        identity: { homeserver, userId, deviceId },
+        faultInjector: (point) => {
+          operations.push(point);
+        },
+      });
+      const acp = new FakeAcp();
+      const matrix = new FakeLiveMatrix();
+      const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix, stateStore: store, loadSession });
+      acp.promptImpl = async (sessionId) => {
+        acp.emit({ sessionId, kind: "session_info_update", title: "Unique title" });
+        acp.emit({ sessionId, kind: "agent_message_chunk", messageId: "answer", text: "Unique answer" });
+        return methodError();
+      };
+      await bridge.handleTimelineEvent(event("$root", ROOM_ONE, "Unique prompt"), async () => {
+        await store.markEventCompleted(ROOM_ONE, "$root");
+      });
+      await waitFor(() => matrix.html.at(-1)?.snapshot?.status === "idle");
+      acp.emit({ sessionId: "session-1", kind: "session_info_update", title: "Unique late title" });
+      await waitFor(() => matrix.html.at(-1)?.snapshot?.title === "Unique late title");
+      assert.equal(matrix.html.at(-1)?.snapshot?.summary, "Answer: Unique answer");
+      assert.equal(matrix.html.at(-1)?.snapshot?.revision, 5);
+      await bridge.stop();
+      const replacement = ["write", "file-fsync", "rename", "directory-fsync"];
+      assert.deepEqual(operations, Array.from({ length: loadSession ? 3 : 2 }, () => replacement).flat());
+      assert.doesNotMatch(await readFile(store.statePath, "utf8"), /Unique|snapshot|title|summary|status|revision/u);
+    });
+  }
+});
+
 void test("admitted setup is durable before prompt and reset remains known after restart without eager loading", async () => {
   await withThreadState(async (store, stateDir) => {
     const root = { kind: "thread", roomId: ROOM_ONE, threadRootEventId: "$durable-root" } as const;
@@ -3128,19 +3166,13 @@ void test("admitted setup is durable before prompt and reset remains known after
     const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix, stateStore: store, loadSession: true });
     const initial = bridge.handleTimelineEvent(event(root.threadRootEventId));
     await waitFor(() => finishSetup !== undefined);
-    assert.deepEqual(store.getConversationRecord(root), {
-      ...root,
-      snapshot: { version: 1, revision: 1, title: "hello", summary: "Prompt: hello", status: "active" },
-    });
+    assert.deepEqual(store.getConversationRecord(root), root);
     const follow = bridge.handleTimelineEvent(threadEvent("$during-setup", root.threadRootEventId));
     finishSetup({ sessionId: "durable-session" });
     await Promise.all([initial, follow]);
     assert.deepEqual(acp.loadCalls, []);
     await bridge.handleTimelineEvent(threadEvent("$durable-reset", root.threadRootEventId, "/reset"));
-    assert.deepEqual(store.getConversationRecord(root), {
-      ...root,
-      snapshot: { version: 1, revision: 4, title: "hello", summary: "Prompt: hello", status: "idle" },
-    });
+    assert.deepEqual(store.getConversationRecord(root), root);
     assert.equal(store.getConversationRecord(other)?.sessionId, "retained-other");
     assert.equal(store.getSessionMapping(ROOM_ONE), "retained-room");
     await bridge.stop();
@@ -3155,21 +3187,29 @@ void test("admitted setup is durable before prompt and reset remains known after
     });
     const restoredAcp = new FakeAcp();
     restoredAcp.promptImpl = async () => methodError();
+    const historyReads: string[] = [];
+    matrix.recoverThreadMetadata = async (_, id) => {
+      historyReads.push(id);
+      return [...matrix.sent].reverse().find((part) => part.threadRootEventId === id && part.snapshot)?.snapshot;
+    };
     const restored = new BridgeCoordinator({
       config: threadConfig(),
       acp: restoredAcp,
-      matrix: new FakeMatrix(),
+      matrix,
       stateStore: restoredStore,
       loadSession: true,
     });
     assert.equal(restoredAcp.loadCalls.length, 0);
+    assert.deepEqual(historyReads, []);
     await restored.handleTimelineEvent(threadEvent("$restart-follow", root.threadRootEventId));
+    assert.equal(matrix.sent.at(-1)?.snapshot?.revision, 6);
     assert.equal(restoredAcp.sessionCount, 1);
     assert.deepEqual(restoredAcp.loadCalls, []);
     assert.equal(restoredStore.getConversationRecord(root)?.sessionId, "session-1");
     await restored.handleTimelineEvent(threadEvent("$restart-other", other.threadRootEventId));
     assert.deepEqual(restoredAcp.loadCalls, ["retained-other"]);
     assert.equal(restoredAcp.promptCalls[1]?.sessionId, "retained-other");
+    assert.deepEqual(historyReads, [root.threadRootEventId, other.threadRootEventId]);
     await restored.stop();
   });
 });
@@ -3205,6 +3245,11 @@ void test("snapshot survives restart without load support and never uses thought
   await withThreadState(async (store, stateDir) => {
     const acp = new FakeAcp();
     const matrix = new FakeLiveMatrix();
+    const reads: string[][] = [];
+    matrix.recoverThreadMetadata = async (roomId, rootId) => {
+      reads.push([roomId, rootId]);
+      return matrix.sent.at(-1)?.snapshot;
+    };
     const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix, stateStore: store });
     acp.promptImpl = async (sessionId) => {
       acp.emit({ sessionId, kind: "agent_thought_chunk", messageId: "thought", text: "private" });
@@ -3219,6 +3264,7 @@ void test("snapshot survives restart without load support and never uses thought
       summary: "Prompt: Keep this title",
       status: "idle",
     };
+    assert.deepEqual(reads, []);
     assert.deepEqual(matrix.sent.at(-1)?.snapshot, idle);
     assert.ok(matrix.html.every((message) => message.snapshot?.summary === idle.summary));
     await bridge.stop();
@@ -3230,12 +3276,112 @@ void test("snapshot survives restart without load support and never uses thought
     await restored.handleTimelineEvent(threadEvent("$again", "$private", "A different prompt"));
     assert.equal(next.promptCalls.length, 1);
     assert.deepEqual(matrix.sent.at(-1)?.snapshot, { ...idle, revision: 4 });
-    assert.equal(JSON.stringify(restoredStore.getConversationRecords()).includes("private tool"), false);
+    await restored.handleTimelineEvent(threadEvent("$warm", "$private"));
+    assert.deepEqual(matrix.sent.at(-1)?.snapshot, { ...idle, revision: 6 });
+    assert.deepEqual(reads, [[ROOM_ONE, "$private"]]);
+    assert.deepEqual(restoredStore.getConversationRecords(), [
+      { kind: "thread", roomId: ROOM_ONE, threadRootEventId: "$private" },
+    ]);
     await restored.stop();
   });
 });
 
-void test("without load support prior threads become unknown but live reset identities remain usable", async () => {
+void test("replayed root resumes its saved session and Matrix revision after an interrupted turn", async () => {
+  await withThreadState(async (store) => {
+    const root = { kind: "thread", roomId: ROOM_ONE, threadRootEventId: "$interrupted" } as const;
+    await store.setConversationRecord({ ...root, sessionId: "saved" });
+    const acp = new FakeAcp();
+    acp.promptImpl = async () => methodError();
+    const matrix = new FakeMatrix();
+    matrix.recoverThreadMetadata = async () => ({
+      version: 1,
+      revision: 7,
+      status: "active",
+      title: "Earlier",
+      summary: "Answer: latest",
+    });
+    const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix, stateStore: store, loadSession: true });
+    await bridge.handleTimelineEvent(event(root.threadRootEventId));
+    assert.deepEqual(acp.loadCalls, ["saved"]);
+    assert.equal(matrix.sent.at(-1)?.snapshot?.title, "Earlier");
+    assert.equal(matrix.sent.at(-1)?.snapshot?.revision, 9);
+    await bridge.stop();
+  });
+});
+
+void test("a root already known to the session store is a replay even without a durable mapping", async () => {
+  const sessionStore = new InMemorySessionStore();
+  sessionStore.setConversationRecord({ kind: "thread", roomId: ROOM_ONE, threadRootEventId: "$replay" });
+  const acp = new FakeAcp();
+  acp.promptImpl = async () => methodError();
+  const matrix = new FakeMatrix();
+  const reads: string[] = [];
+  matrix.recoverThreadMetadata = async (_, root) => {
+    reads.push(root);
+    return { version: 1, revision: 11, status: "idle", title: "Previous", summary: "Answer: last" };
+  };
+  const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix, sessionStore });
+  await bridge.handleTimelineEvent(event("$replay"));
+  assert.equal(matrix.sent.at(-1)?.snapshot?.revision, 13);
+  await bridge.handleTimelineEvent(event("$fresh"));
+  assert.equal(matrix.sent.at(-1)?.snapshot?.revision, 2);
+  assert.deepEqual(reads, ["$replay"]);
+  await bridge.stop();
+});
+
+void test("only admitted cold prompts read history; failed recovery retries without regressing revisions", async () => {
+  await withThreadState(async (store) => {
+    await store.setConversationRecord({
+      kind: "thread",
+      roomId: ROOM_ONE,
+      threadRootEventId: "$known",
+      sessionId: "saved",
+    });
+    const acp = new FakeAcp();
+    const matrix = new FakeLiveMatrix();
+    const reads: string[] = [];
+    matrix.recoverThreadMetadata = async (_, root) => {
+      reads.push(root);
+      if (reads.length === 1) throw new Error("private history failure");
+      return { version: 1, revision: 42, status: "active", title: "Recovered", summary: "Answer: last" };
+    };
+    const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix, stateStore: store, loadSession: true });
+    await bridge.handleTimelineEvent(threadEvent("$unknown", "$unknown-root"));
+    await bridge.handleTimelineEvent({ ...threadEvent("$denied", "$known"), sender: "@other:example.org" });
+    await bridge.handleTimelineEvent(threadEvent("$wrong-room", "$known", "test", ROOM_TWO));
+    await bridge.handleTimelineEvent(threadEvent("$oversized", "$known", "x".repeat(1001)));
+    assert.deepEqual(reads, []);
+    assert.equal(acp.promptCalls.length, 0);
+    acp.promptImpl = async (sessionId) => {
+      acp.emit({ sessionId, kind: "session_info_update", title: "Unavailable" });
+      acp.emit({ sessionId, kind: "agent_message_chunk", messageId: "first", text: "Still chatting" });
+      return methodError();
+    };
+    await bridge.handleTimelineEvent(threadEvent("$first", "$known"));
+    await waitFor(() => matrix.html.length > 0);
+    assert.equal(matrix.html[0]?.snapshot, undefined);
+    assert.equal(matrix.sent.at(-1)?.snapshot, undefined);
+    assert.equal(bridge.fatalError, undefined);
+    acp.promptImpl = async () => methodError();
+    await bridge.handleTimelineEvent(threadEvent("$retry", "$known"));
+    assert.deepEqual(matrix.sent.at(-1)?.snapshot, {
+      version: 1,
+      revision: 44,
+      status: "idle",
+      title: "Recovered",
+      summary: "Answer: last",
+    });
+    await bridge.handleTimelineEvent(threadEvent("$retry", "$known"));
+    await bridge.handleTimelineEvent(threadEvent("$warm", "$known"));
+    assert.equal(matrix.sent.at(-1)?.snapshot?.revision, 46);
+    assert.deepEqual(reads, ["$known", "$known"]);
+    assert.deepEqual(acp.loadCalls, ["saved"]);
+    assert.equal(acp.promptCalls.length, 3);
+    await bridge.stop();
+  });
+});
+
+void test("without load support prior thread identities remain usable but session IDs are discarded", async () => {
   await withThreadState(async (store) => {
     const old = { kind: "thread", roomId: ROOM_ONE, threadRootEventId: "$no-load-old" } as const;
     await store.setConversationRecord({ ...old, sessionId: "unusable" });
@@ -3244,21 +3390,17 @@ void test("without load support prior threads become unknown but live reset iden
     const matrix = new FakeMatrix();
     const bridge = new BridgeCoordinator({ config: threadConfig(), acp, matrix, stateStore: store });
     await bridge.handleTimelineEvent(threadEvent("$no-load-follow", old.threadRootEventId));
-    assert.equal(matrix.sent.at(-1)?.responseKind, "unknown_thread");
+    assert.equal(matrix.sent.at(-1)?.responseKind, "error");
     await bridge.handleTimelineEvent(event("$no-load-new"));
     await bridge.handleTimelineEvent(threadEvent("$no-load-reset", "$no-load-new", "/reset"));
     await bridge.handleTimelineEvent(threadEvent("$no-load-fresh", "$no-load-new"));
     assert.deepEqual(
       acp.promptCalls.map(({ sessionId }) => sessionId),
-      ["session-1", "session-2"],
+      ["session-1", "session-2", "session-3"],
     );
     assert.deepEqual(store.getConversationRecords(), [
-      {
-        kind: "thread",
-        roomId: ROOM_ONE,
-        threadRootEventId: "$no-load-new",
-        snapshot: { version: 1, revision: 4, title: "hello", summary: "Prompt: hello", status: "idle" },
-      },
+      old,
+      { kind: "thread", roomId: ROOM_ONE, threadRootEventId: "$no-load-new" },
     ]);
     assert.deepEqual(acp.loadCalls, []);
     await bridge.stop();
@@ -3287,7 +3429,6 @@ void test("healthy creation errors preserve admitted thread identity and allow r
         kind: "thread",
         roomId: ROOM_ONE,
         threadRootEventId: "$failed-root",
-        snapshot: { version: 1, revision: 2, title: "hello", summary: "Prompt: hello", status: "idle" },
       },
     );
     assert.equal(matrix.sent.at(-1)?.responseKind, "error");

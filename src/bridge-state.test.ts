@@ -534,7 +534,7 @@ void test("thread records isolate modes, roots and rooms, persist sessionless ad
   });
 });
 
-void test("room pruning removes all thread identities while no-load startup discards both modes and preserves live identities", async () => {
+void test("room pruning removes disallowed threads; no-load startup retains allowed identities and the ledger", async () => {
   await withStateDir(async (stateDir) => {
     const store = await openStore(stateDir);
     await store.setSessionMapping(ROOM_ONE, "room-session");
@@ -549,58 +549,16 @@ void test("room pruning removes all thread identities while no-load startup disc
     assert.deepEqual(reopened.getConversationRecords(), [THREAD_OTHER_ROOM]);
     const live = new InMemorySessionStore();
     live.setConversationRecord({ ...THREAD_OTHER_ROOM, sessionId: "live-session" });
-    assert.equal(await reopened.discardSessionMappings(), true);
-    assert.equal(await reopened.discardSessionMappings(), false);
-    assert.deepEqual((await openStore(stateDir)).getConversationRecords(), []);
+    await reopened.setConversationRecord({ ...THREAD_OTHER_ROOM, sessionId: "old-session" });
+    await reopened.setConversationRecord(THREAD_TWO);
+    await reopened.setSessionMapping(ROOM_TWO, "old-room");
+    assert.equal(await reopened.discardSessionMappings([ROOM_TWO]), true);
+    assert.equal(await reopened.discardSessionMappings([ROOM_TWO]), false);
+    assert.deepEqual((await openStore(stateDir)).getConversationRecords(), [THREAD_OTHER_ROOM]);
     assert.equal(live.resetConversation(THREAD_OTHER_ROOM), true);
     assert.deepEqual(live.getConversationRecord(THREAD_OTHER_ROOM), THREAD_OTHER_ROOM);
     assert.deepEqual(reopened.getSnapshot().completedEventIds, { [ROOM_ONE]: [EVENT_ONE] });
     assert.equal(reopened.getSnapshot().initialized, true);
-  });
-});
-
-void test("both stores reuse frozen snapshots while isolating the outer record", async () => {
-  await withStateDir(async (stateDir) => {
-    const snapshot = Object.freeze({
-      version: 1,
-      revision: 1,
-      status: "active",
-      title: "Root",
-      summary: "Prompt: Root",
-    } as const);
-    for (const store of [new InMemorySessionStore(), await openStore(stateDir)]) {
-      const record = { ...THREAD_ONE, sessionId: "initial", snapshot };
-      await store.setConversationRecord(record);
-      record.sessionId = "changed";
-      const stored = store.getConversationRecord(THREAD_ONE);
-      assert.ok(stored?.kind === "thread");
-      assert.equal(stored.sessionId, "initial");
-      assert.strictEqual(stored.snapshot, snapshot);
-    }
-  });
-});
-
-void test("session updates retain the latest snapshot; no-load startup retains only allowed threads with snapshots", async () => {
-  await withStateDir(async (stateDir) => {
-    const store = await openStore(stateDir);
-    const snapshot = { version: 1, revision: 3, status: "idle", title: "Root", summary: "Public" } as const;
-    const input = { ...snapshot, title: "Root" };
-    const pending = store.setConversationRecord({ ...THREAD_ONE, snapshot: input });
-    assert.equal(Object.isFrozen(input), false);
-    input.title = "changed";
-    await pending;
-    await store.setConversationRecord({ ...THREAD_ONE, sessionId: "mapped" });
-    assert.equal(
-      await store.setConversationRecord({ ...THREAD_ONE, sessionId: "mapped", snapshot: { ...snapshot, revision: 2 } }),
-      false,
-    );
-    await store.setConversationRecord({ ...THREAD_OTHER_ROOM, snapshot });
-    await store.setConversationRecord(THREAD_TWO);
-    assert.equal(await store.discardSessionMappings([ROOM_ONE]), true);
-    assert.equal(await store.discardSessionMappings([ROOM_ONE]), false);
-    const reopened = await openStore(stateDir);
-    assert.deepEqual(reopened.getConversationRecords(), [{ ...THREAD_ONE, snapshot }]);
-    assert.ok(Object.isFrozen(reopened.getSnapshot().threadRecords[0]?.snapshot));
   });
 });
 

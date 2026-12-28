@@ -71,8 +71,8 @@ function createFixture(maxRetainedEvents = 20, routing = {}) {
 void test("combined edit budget splits tools and an older card can publish the latest revision once", async () => {
   const calls: MatrixOutputPublication[] = [];
   const routing = { threadRootEventId: "$root" };
-  const metadata = new ConversationMetadata(undefined, async () => {});
-  await metadata.startTurn("Root");
+  const metadata = new ConversationMetadata();
+  metadata.startTurn("Root");
   const maxMatrixMessageBytes = 32_768;
   const queue = new ConversationPublication({
     routing,

@@ -6,13 +6,7 @@ import { join } from "node:path";
 
 import { validatePrivateStateDirectory, validatePrivateStateFileMetadata, ConfigurationError } from "./config.js";
 import { conversationKey, type ConversationIdentity } from "./conversation-identity.js";
-import { isStoredSnapshot } from "./conversation-metadata.js";
-import {
-  copyThreadRecord,
-  retainLatestSnapshot,
-  type ConversationRecord,
-  type ThreadConversationRecord,
-} from "./session-store.js";
+import type { ConversationRecord, ThreadConversationRecord } from "./session-store.js";
 import type { DiagnosticSink } from "./diagnostics.js";
 import type { AcpSessionId } from "./acp-client.js";
 import { closeQuietly, unlinkQuietly } from "./file-utils.js";
@@ -367,19 +361,18 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
     if (record.kind === "room") {
       return this.setSessionMapping(record.roomId, record.sessionId);
     }
-    const accepted = copyThreadRecord(record);
+    const accepted = { ...record };
     return this.#enqueue(async () => {
       const current = this.#state;
       const key = conversationKey(accepted);
       const existing = current?.threads.get(key);
-      const updated = retainLatestSnapshot(accepted, existing);
-      if (existing && existing.sessionId === updated.sessionId && existing.snapshot === updated.snapshot) {
+      if (existing !== undefined && existing.sessionId === accepted.sessionId) {
         return false;
       }
       const next: InternalState = {
         initialized: current?.initialized ?? false,
         sessions: new Map(current?.sessions ?? []),
-        threads: new Map(current?.threads ?? []).set(key, updated),
+        threads: new Map(current?.threads ?? []).set(key, accepted),
         completedEventIds: cloneCompletedEventIds(current?.completedEventIds),
       };
       await this.#persist(next);
@@ -397,17 +390,13 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
     return this.#enqueue(async () => {
       const current = this.#state;
       const key = conversationKey(accepted);
-      const existing = current?.threads.get(key);
-      if (current === undefined || existing?.sessionId === undefined) {
+      if (current === undefined || current.threads.get(key)?.sessionId === undefined) {
         return false;
       }
       const next: InternalState = {
         initialized: current.initialized,
         sessions: new Map(current.sessions),
-        threads: new Map(current.threads).set(key, {
-          ...accepted,
-          ...(existing.snapshot ? { snapshot: existing.snapshot } : {}),
-        }),
+        threads: new Map(current.threads).set(key, accepted),
         completedEventIds: cloneCompletedEventIds(current.completedEventIds),
       };
       await this.#persist(next);
@@ -507,7 +496,7 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
 
   async discardSessionMappings(allowedRooms?: readonly MatrixRoomId[]): Promise<boolean> {
     const retain = (record: ThreadConversationRecord) =>
-      record.snapshot && (allowedRooms === undefined || allowedRooms.includes(record.roomId));
+      allowedRooms === undefined || allowedRooms.includes(record.roomId);
     return this.#enqueue(async () => {
       const current = this.#state;
       if (
@@ -769,7 +758,6 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
       if (Object.hasOwn(rawRecord, "sessionId")) {
         keys.push("sessionId");
       }
-      if (Object.hasOwn(rawRecord, "snapshot")) keys.push("snapshot");
       if (!hasExactKeys(rawRecord, keys)) {
         throw this.#failure("corrupt");
       }
@@ -783,7 +771,6 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
       if (threads.has(key)) {
         throw this.#failure("corrupt");
       }
-      if (record.snapshot) Object.freeze(record.snapshot);
       threads.set(key, record);
     }
     return threads;
@@ -808,10 +795,6 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
       throw this.#failure("invalid-input");
     }
     const keys = value.kind === "room" ? ["kind", "roomId", "sessionId"] : ["kind", "roomId", "threadRootEventId"];
-    if (value.kind === "thread" && Object.hasOwn(value, "snapshot")) {
-      if (!isStoredSnapshot(value.snapshot)) throw this.#failure("invalid-input");
-      keys.push("snapshot");
-    }
     if (value.kind === "thread" && Object.hasOwn(value, "sessionId")) {
       keys.push("sessionId");
     }
@@ -994,7 +977,6 @@ export class PrivateBridgeStateStore implements BridgeStateStore {
           roomId: record.roomId,
           threadRootEventId: record.threadRootEventId,
           sessionId: record.sessionId,
-          snapshot: record.snapshot,
         })),
       completedEventIds,
     })}\n`;

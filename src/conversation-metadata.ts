@@ -1,7 +1,4 @@
-import type { BridgeStateStore } from "./bridge-state.js";
 import { matrixHtmlEditContentBytes, measureSessionField, type MatrixOutputRouting } from "./matrix-message-content.js";
-import type { ConversationIdentity } from "./conversation-identity.js";
-import type { SessionStore } from "./session-store.js";
 import { isRecord } from "./object-validation.js";
 
 export interface ConversationMetadataSnapshot {
@@ -76,7 +73,7 @@ export function createRejectedSnapshot(prompt: string, reason: string): Conversa
   });
 }
 
-export function isStoredSnapshot(value: unknown): value is ConversationMetadataSnapshot {
+export function isSessionSnapshot(value: unknown): value is ConversationMetadataSnapshot {
   return (
     isRecord(value) &&
     Object.keys(value).length === 5 &&
@@ -94,56 +91,16 @@ export function isStoredSnapshot(value: unknown): value is ConversationMetadataS
   );
 }
 
-interface ThreadStorage {
-  readonly sessions: SessionStore;
-  readonly state: BridgeStateStore | undefined;
-  readonly loadSession: boolean;
-  readonly onFailure: () => void;
-}
-
 /** One thread, independent of whether the agent can reload its ACP session. */
 export class ConversationMetadata {
   #current: ConversationMetadataSnapshot | undefined;
 
   #onChange: (() => void) | undefined;
 
-  static open(
-    identity: Extract<ConversationIdentity, { kind: "thread" }>,
-    routing: MatrixOutputRouting,
-    limit: number,
-    { sessions, state, loadSession, onFailure }: ThreadStorage,
-  ): ConversationMetadata {
-    const previous = state?.getConversationRecord(identity) ?? sessions.getConversationRecord(identity);
-    return new ConversationMetadata(
-      previous?.kind === "thread" ? previous.snapshot : undefined,
-      async (snapshot) => {
-        try {
-          const sessionId = sessions.getConversationRecord(identity)?.sessionId;
-          sessions.setConversationRecord({ ...identity, snapshot, ...(sessionId ? { sessionId } : {}) });
-          const durableId = loadSession ? (sessionId ?? state?.getConversationRecord(identity)?.sessionId) : undefined;
-          await state?.setConversationRecord({ ...identity, snapshot, ...(durableId ? { sessionId: durableId } : {}) });
-        } catch {
-          onFailure();
-        }
-      },
-      reserveSessionBytes(routing, limit),
-    );
-  }
-
-  #ready = Promise.resolve();
-
-  readonly #save: (snapshot: ConversationMetadataSnapshot) => Promise<void>;
-
   readonly #budget: number;
 
-  constructor(
-    previous: ConversationMetadataSnapshot | undefined,
-    save: (snapshot: ConversationMetadataSnapshot) => Promise<void>,
-    budget = Infinity,
-  ) {
+  constructor(budget = Infinity) {
     this.#budget = budget;
-    this.#current = previous;
-    this.#save = save;
   }
 
   get current(): ConversationMetadataSnapshot | undefined {
@@ -157,29 +114,20 @@ export class ConversationMetadata {
     };
   }
 
-  async persisted(): Promise<ConversationMetadataSnapshot | undefined> {
-    for (;;) {
-      const snapshot = this.#current;
-      await this.#ready;
-      if (snapshot === this.#current) return snapshot;
-    }
-  }
-
-  startTurn(prompt: string): Promise<void> {
+  startTurn(prompt: string, recovered?: ConversationMetadataSnapshot): void {
+    const previous = this.#current ?? recovered;
     this.#change(
       "active",
-      this.#current?.title ?? getPromptTitle(prompt),
-      this.#current?.summary ?? takeExcerpt(`Prompt: ${prompt.trim()}`, summaryLimit),
+      previous?.title ?? getPromptTitle(prompt),
+      previous?.summary ?? takeExcerpt(`Prompt: ${prompt.trim()}`, summaryLimit),
+      previous?.revision,
     );
-    return this.#ready;
   }
 
-  finishTurn(pendingAnswer = ""): Promise<void> {
-    if (this.#current?.status === "active") {
-      this.updateAnswer(pendingAnswer);
-      this.#change("idle", this.#current.title, this.#current.summary);
-    }
-    return this.#ready;
+  finishTurn(pendingAnswer = ""): void {
+    if (this.#current?.status !== "active") return;
+    this.updateAnswer(pendingAnswer);
+    if (this.#current) this.#change("idle", this.#current.title, this.#current.summary);
   }
 
   updateAnswer(text: string): void {
@@ -194,15 +142,20 @@ export class ConversationMetadata {
     this.#change(previous.status, takeExcerpt(title, titleLimit), previous.summary);
   }
 
-  #change(status: ConversationMetadataSnapshot["status"], title: string, summary: string): void {
+  #change(
+    status: ConversationMetadataSnapshot["status"],
+    title: string,
+    summary: string,
+    revision = this.#current?.revision ?? 0,
+  ): void {
     const previous = this.#current;
     [title, summary] = fitFields(title, summary, this.#budget);
     if (previous?.status === status && previous.title === title && previous.summary === summary) return;
-    const revision = (previous?.revision ?? 0) + 1;
-    if (!Number.isSafeInteger(revision)) throw new RangeError("session revision exhausted");
-    const snapshot = Object.freeze({ version: 1, revision, status, title, summary });
-    this.#current = snapshot;
-    this.#ready = this.#ready.then(() => this.#save(snapshot));
+    if (revision === Number.MAX_SAFE_INTEGER) {
+      this.#current = undefined;
+      return;
+    }
+    this.#current = Object.freeze({ version: 1, revision: revision + 1, status, title, summary });
     this.#onChange?.();
   }
 }

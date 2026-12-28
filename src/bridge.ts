@@ -3,7 +3,7 @@ import { MatrixDelivery, type DeliveryOptions } from "./matrix-delivery.js";
 import { PromptPermits } from "./prompt-permits.js";
 import { createCancellationController } from "./cancellation.js";
 import { randomUUID } from "node:crypto";
-import { createRejectedSnapshot, ConversationMetadata } from "./conversation-metadata.js";
+import { createRejectedSnapshot, ConversationMetadata, reserveSessionBytes } from "./conversation-metadata.js";
 import { SessionOutput } from "./session-output.js";
 import { ConversationPublication } from "./conversation-publication.js";
 import type { MatrixSafeHtml } from "./matrix-html.js";
@@ -84,6 +84,7 @@ export interface BridgeSnapshot {
 
 interface MessageOperation {
   readonly kind: "message";
+  readonly newThread: boolean;
   readonly payload: string;
   readonly deliveryProvenance: MessageDeliveryProvenance;
   delivery: "prompt" | "steer";
@@ -766,6 +767,7 @@ export class BridgeCoordinator {
         ? { kind: "reset" }
         : {
             kind: "message",
+            newThread: !known,
             delivery: selection.kind,
             payload: selection.payload,
             deliveryProvenance: selection.provenance,
@@ -803,13 +805,8 @@ export class BridgeCoordinator {
     return (
       this.#rooms.get(identity.roomId)?.conversations.has(conversationKey(identity)) === true ||
       this.#sessionStore.getConversationRecord(identity) !== undefined ||
-      this.#storedThread(identity) !== undefined
+      this.#stateStore?.getConversationRecord(identity) !== undefined
     );
-  }
-
-  #storedThread(identity: ConversationIdentity) {
-    const record = this.#stateStore?.getConversationRecord(identity);
-    return record?.kind === "thread" && (this.#loadSession || record.snapshot) ? record : undefined;
   }
 
   #admit(event: InboundMatrixEvent): AcceptedInboundDecision | OversizedInboundDecision | "ignored" | "duplicate" {
@@ -1099,25 +1096,8 @@ export class BridgeCoordinator {
         await this.#resetConversation(run);
         return;
       }
-      const { identity } = conversation;
-      const routing = routingForEvent(entry.event);
-      if (identity.kind === "thread") {
-        conversation.metadata ??= ConversationMetadata.open(
-          identity,
-          routing,
-          this.#config.limits.maxMatrixMessageBytes,
-          {
-            sessions: this.#sessionStore,
-            state: this.#stateStore,
-            loadSession: this.#loadSession,
-            onFailure: () => this.#triggerFatal({ code: "state", message: "Private bridge state failure" }),
-          },
-        );
-        await conversation.metadata.startTurn(
-          identity.threadRootEventId === entry.event.eventId ? entry.event.body : "",
-        );
-        if (this.#fatal) return;
-      }
+      await this.#startThreadTurn(conversation, entry);
+      if (this.#stopping || this.#fatal) return;
       const { metadata } = conversation;
       let resolution: SessionResolution;
       let response: RenderableResponse | undefined;
@@ -1130,7 +1110,7 @@ export class BridgeCoordinator {
           const output = conversation.sessionId
             ? this.#renderingBySession.get(conversation.sessionId)?.output
             : undefined;
-          await metadata.finishTurn(output?.pendingAnswer);
+          metadata.finishTurn(output?.pendingAnswer);
         }
       }
       if (
@@ -1149,6 +1129,29 @@ export class BridgeCoordinator {
       void this.#stopTyping(run);
       this.#finishRun(run);
     }
+  }
+
+  async #startThreadTurn(conversation: ConversationState, { event, newThread }: MessageQueueEntry): Promise<void> {
+    const { identity } = conversation;
+    if (identity.kind !== "thread") return;
+    conversation.metadata ??= new ConversationMetadata(
+      reserveSessionBytes(routingForEvent(event), this.#config.limits.maxMatrixMessageBytes),
+    );
+    const { metadata } = conversation;
+    if (metadata.current || newThread) {
+      metadata.startTurn(event.body);
+      return;
+    }
+    if (!this.#matrix.recoverThreadMetadata) return;
+    let previous;
+    try {
+      previous = await this.#matrix.recoverThreadMetadata(identity.roomId, identity.threadRootEventId);
+    } catch {
+      // Leave metadata cold. Chat continues without a potentially stale revision; retry next turn.
+      this.#diagnostic("warn", "thread-history-unavailable", { roomId: identity.roomId });
+      return;
+    }
+    metadata.startTurn(event.body, previous);
   }
 
   async #resetConversation({ conversation, entry, room }: ActiveRun): Promise<void> {
@@ -1371,6 +1374,18 @@ export class BridgeCoordinator {
             return { failureCode: sessionFailureCode(error) };
           }
         }
+      }
+    }
+    if (
+      conversation.identity.kind === "thread" &&
+      this.#stateStore &&
+      !this.#stateStore.getConversationRecord(conversation.identity)
+    ) {
+      try {
+        await this.#stateStore.setConversationRecord(conversation.identity);
+      } catch {
+        this.#triggerFatal({ code: "state", message: "Private bridge state failure" });
+        return { failureCode: "state" };
       }
     }
     try {
@@ -1664,7 +1679,7 @@ export class BridgeCoordinator {
     response: RenderableResponse,
     options?: DeliveryOptions,
   ): Promise<void> {
-    const snapshot = await conversation.metadata?.persisted();
+    const snapshot = conversation.metadata?.current;
     const routing = routingForEvent(entry.event);
     await this.#deliverDescriptor(
       room.roomId,

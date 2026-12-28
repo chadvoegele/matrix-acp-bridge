@@ -60,20 +60,11 @@ function createFixture(maximumPending = 10) {
   };
 }
 
-void test("metadata waits for persistence and coalesces with live edits racing a refresh", async () => {
-  const saving = createGate();
-  const releaseSave = createGate();
+void test("metadata coalesces with live edits racing a refresh", async () => {
   const sending = createGate();
   const releaseSend = createGate();
-  const saved: number[] = [];
-  const metadata = new ConversationMetadata(undefined, async ({ revision }) => {
-    if (revision === 2) {
-      saving.release();
-      await releaseSave.promise;
-    }
-    saved.push(revision);
-  });
-  await metadata.startTurn("Root");
+  const metadata = new ConversationMetadata();
+  metadata.startTurn("Root");
   const calls: MatrixOutputPublication[] = [];
   const queue = new ConversationPublication({
     maximumPending: 4,
@@ -93,20 +84,14 @@ void test("metadata waits for persistence and coalesces with live edits racing a
   queue.messages.flush("a", [createPart("old")]);
   await queue.waitForIdle();
   queue.updateTitle("First");
-  await saving.promise;
   queue.updateAnswer("new");
   queue.messages.flush("a", [createPart("new")]);
-  await Promise.resolve();
-  assert.deepEqual(saved, [1]);
-  assert.equal(calls.length, 1);
-  releaseSave.release();
   await sending.promise;
   queue.updateTitle("Late");
   queue.updateTitle("Late");
-  await metadata.finishTurn("new");
+  metadata.finishTurn("new");
   releaseSend.release();
   await queue.waitForIdle();
-  assert.deepEqual(saved, [1, 2, 3, 4, 5]);
   assert.deepEqual(
     calls.map(({ body, targetEventId, snapshot }) => [body, targetEventId, snapshot?.revision]),
     [

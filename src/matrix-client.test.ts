@@ -23,7 +23,7 @@ import {
   type MatrixSdkRoomLike,
 } from "./matrix-client.js";
 import { DEFAULT_LIMITS, type BridgeConfig, type MatrixConfig } from "./config.js";
-import { matrixHtmlContentBytes, matrixThreadRelation } from "./matrix-message-content.js";
+import { matrixHtmlContent, matrixHtmlContentBytes, matrixThreadRelation } from "./matrix-message-content.js";
 import type { DiagnosticFields, DiagnosticSink } from "./diagnostics.js";
 import type { CryptoStatePaths } from "./crypto-contracts.js";
 import type { InboundMatrixEvent, MatrixSyncBatch } from "./matrix-client.js";
@@ -551,6 +551,7 @@ function captureDiagnostics(
 }
 
 interface RealSdkHttpHarnessOptions {
+  readonly history?: (url: URL) => unknown;
   readonly syncFailures?: number;
   readonly syncFailureStatus?: number;
   readonly syncFailureErrcode?: string;
@@ -585,7 +586,9 @@ function createRealSdkHttpHarness(options: RealSdkHttpHarnessOptions = {}): Real
     if (url.pathname.endsWith("/whoami")) {
       body = { user_id: BRIDGE_USER_ID, device_id: "BRIDGE-DEVICE" };
     } else if (url.pathname.endsWith("/versions")) {
-      body = { versions: ["r0.6.0"] };
+      body = { versions: options.history ? ["v1.10"] : ["r0.6.0"] };
+    } else if (options.history && /\/(?:relations|event)\//u.test(url.pathname)) {
+      body = options.history(url);
     } else if (url.pathname.endsWith("/capabilities")) {
       body = { capabilities: {} };
     } else if (url.pathname.endsWith("/pushrules/")) {
@@ -870,6 +873,56 @@ void test("default SDK factory aborts a stalled send at 30 seconds and permits a
       assert.equal(attempts[0], attempts[1]);
     } finally {
       globalThis.setTimeout = previousSetTimeout;
+      await adapter.stop();
+    }
+  });
+});
+
+void test("real SDK reads one recursive page and verifies a missing edit target without replaying events", async () => {
+  const requests: URL[] = [];
+  const snapshot = { version: 1, title: "Title", summary: "Answer: latest", status: "idle", revision: 9 } as const;
+  const message = { threadRootEventId: "$root", body: "Answer", formattedBody: "Answer", snapshot };
+  const original = {
+    event_id: "$original",
+    sender: BRIDGE_USER_ID,
+    room_id: ROOM_ID,
+    type: "m.room.message",
+    content: matrixHtmlContent({ ...message, snapshot: { ...snapshot, revision: 5 } }),
+  };
+  const harness = createRealSdkHttpHarness({
+    history: (url) => {
+      requests.push(url);
+      if (url.pathname.includes("/event/")) return original;
+      return {
+        chunk: [
+          { ...original, event_id: "$user", sender: ALICE },
+          { ...original, event_id: "$edit", content: matrixHtmlContent(message, "$original") },
+        ],
+        next_batch: "ignored",
+      };
+    },
+  });
+  await withFetch(harness.fetch, async () => {
+    const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "runtime-test-token");
+    const batches: MatrixSyncBatch[] = [];
+    adapter.onSyncBatch((batch) => {
+      batches.push(batch);
+    });
+    try {
+      await adapter.start();
+      await assert.rejects(adapter.recoverThreadMetadata(OTHER_ROOM_ID, "$root"));
+      assert.deepEqual(await adapter.recoverThreadMetadata(ROOM_ID, "$root"), snapshot);
+      assert.deepEqual(
+        requests.map((url) => decodeURIComponent(url.pathname)),
+        [`/_matrix/client/v1/rooms/${ROOM_ID}/relations/$root`, `/_matrix/client/v3/rooms/${ROOM_ID}/event/$original`],
+      );
+      assert.deepEqual(Object.fromEntries(requests[0]!.searchParams), { dir: "b", recurse: "true", limit: "10" });
+      const events = batches.flatMap((batch) => batch.rooms.flatMap((room) => room.timeline));
+      assert.deepEqual(
+        events.filter((item) => item.type === "m.room.message").map((item) => item.eventId),
+        ["$offline:example.org"],
+      );
+    } finally {
       await adapter.stop();
     }
   });

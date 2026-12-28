@@ -291,12 +291,7 @@ export class ConversationPublication {
   async #publish(emitter: Emitter, message: MatrixOutputPublication): Promise<MatrixEventId | undefined> {
     const { metadata } = this.#options;
     if (!metadata) return this.#options.publish(emitter, message);
-    const snapshot = await metadata.persisted();
-    if (this.#stopped) return;
-    if (message === this.#latest?.message && this.#pending.length > 0) {
-      this.#refresh = true;
-      return;
-    }
+    const snapshot = metadata.current;
     const fields = getReplySession(
       { ...this.#options.routing, ...(snapshot ? { snapshot } : {}) },
       this.#options.maxMatrixMessageBytes,

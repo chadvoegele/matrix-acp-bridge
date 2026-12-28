@@ -8,6 +8,8 @@ import type { Clock } from "./clock.js";
 import { BridgeDiscovery, powerLevels, type RoomStateEvent } from "./bridge-discovery.js";
 import { RateLimitedDiagnosticSink } from "./diagnostics.js";
 import { isValidMatrixEventId } from "./matrix-validation.js";
+import { MatrixThreadHistory, type ThreadHistoryClient } from "./matrix-thread-history.js";
+import type { ConversationMetadataSnapshot } from "./conversation-metadata.js";
 import {
   configureNodeIndexedDb as configureNodeIndexedDatabase,
   flushNodeIndexedDb as flushNodeIndexedDatabase,
@@ -211,6 +213,11 @@ export interface MatrixBridgeAdapter {
   sendMessage(part: RenderedMatrixPart): Promise<void>;
   /** Sends safe HTML text or an edit; returns the event ID to use for later edits. */
   sendHtmlMessage?(message: MatrixHtmlMessage): Promise<MatrixEventId>;
+  /** Resolves empty only for complete history; rejects if recovery is inconclusive. */
+  recoverThreadMetadata?(
+    roomId: MatrixRoomId,
+    rootId: MatrixEventId,
+  ): Promise<ConversationMetadataSnapshot | undefined>;
   /** Send typing state for an active ACP turn. */
   sendTyping?(roomId: MatrixRoomId, isTyping: boolean, timeoutMs: number): Promise<void>;
   /** Sends the unthreaded `m.read` receipt for the supplied event. */
@@ -307,6 +314,7 @@ export interface MatrixSdkRoomLike {
 type SdkListener = (...args: unknown[]) => void;
 
 export interface MatrixSdkClientLike {
+  readonly threadHistory?: ThreadHistoryClient | undefined;
   on(event: string, listener: SdkListener): unknown;
   off?(event: string, listener: SdkListener): unknown;
   removeListener?(event: string, listener: SdkListener): unknown;
@@ -1108,6 +1116,9 @@ function defaultClientFactory(options: MatrixClientCreateOptions): MatrixSdkClie
     getRooms() {
       return client?.getRooms?.() ?? [];
     },
+    get threadHistory() {
+      return sdkClient;
+    },
     async sendStateEvent(roomId, type, content, stateKey) {
       const loaded = await load();
       if (!loaded.sendStateEvent) throw new Error("Matrix state publication unavailable");
@@ -1219,6 +1230,8 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
 
   #discovery?: BridgeDiscovery;
 
+  readonly #history: MatrixThreadHistory;
+
   #intakeEnabled = true;
 
   #prepared = false;
@@ -1293,6 +1306,7 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
         ? options.diagnostics
         : new RateLimitedDiagnosticSink(options.diagnostics);
     this.#clock = options.clock ?? systemClock;
+    this.#history = new MatrixThreadHistory(this.#config, this.#clock);
     const factory = options.clientFactory ?? defaultClientFactory;
     this.#client =
       options.client ??
@@ -1503,6 +1517,17 @@ export class MatrixClientAdapterImpl implements MatrixClientAdapter {
         : { ...part, body: part.content.body, formattedBody: part.formattedBody };
     const content = this.#outputContent(rendered);
     await this.#sendTextContent(part.roomId, content, part.transactionId);
+  }
+
+  async recoverThreadMetadata(
+    roomId: MatrixRoomId,
+    rootId: MatrixEventId,
+  ): Promise<ConversationMetadataSnapshot | undefined> {
+    const client = this.#client.threadHistory;
+    if (!client || !this.#configuredRooms.has(roomId) || !isValidMatrixEventId(rootId) || this.#intakeStopped) {
+      throw new Error("Thread history unavailable");
+    }
+    return this.#history.recover(client, roomId, rootId);
   }
 
   async sendHtmlMessage(message: MatrixHtmlMessage): Promise<MatrixEventId> {
