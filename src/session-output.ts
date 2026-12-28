@@ -5,12 +5,6 @@ import { ActivityCardCollector } from "./activity-card-collector.js";
 import type { Clock } from "./clock.js";
 import type { AgentTextSettings } from "./config.js";
 import type { ConversationPublication } from "./conversation-publication.js";
-import {
-  reservedSessionBytes,
-  matrixHtmlEditContentBytes,
-  type MatrixHtmlBody,
-  type MatrixOutputRouting,
-} from "./matrix-message-content.js";
 import { renderMatrixTextChunks } from "./matrix-text-rendering.js";
 import { renderOutput } from "./output-sink.js";
 import { TextCollector } from "./text-collector.js";
@@ -23,9 +17,7 @@ interface SessionOutputOptions {
   readonly maxEventsPerCard: number;
   readonly maxRetainedEvents: number;
   readonly queue: ConversationPublication;
-  readonly routing?: MatrixOutputRouting;
   readonly clock?: Clock;
-  readonly onAnswer?: (text: string) => void;
   readonly onAbandoned: (reason: "lifecycle") => void;
 }
 
@@ -48,21 +40,20 @@ export class SessionOutput {
   #closed = false;
 
   constructor(options: SessionOutputOptions) {
-    this.#threaded = options.routing?.threadRootEventId !== undefined;
-    const reserve = reservedSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes);
-    const measure = (rendered: MatrixHtmlBody) =>
-      reserve + matrixHtmlEditContentBytes({ ...rendered, ...options.routing });
+    this.#threaded = options.queue.threaded;
+    const measure = options.queue.measureEdit;
     this.#cards = new ActivityCardCollector({
       limits: {
         maxEvents: options.maxEventsPerCard,
         maxMessageBytes: options.maxMatrixMessageBytes,
-        measure: (card) => measure(renderActivityCard({ ...card, collapsed: true }, Number.MAX_SAFE_INTEGER, measure)),
+        measure: (card) =>
+          measure(renderActivityCard({ ...card, collapsed: true }, Number.MAX_SAFE_INTEGER, measure, this.#threaded)),
       },
       maxRetainedEvents: options.maxRetainedEvents,
       onCapacity: () => options.queue.shed(),
       sink: renderOutput(
         options.queue.cards,
-        (card) => [renderActivityCard(card, options.maxMatrixMessageBytes, measure)],
+        (card) => [renderActivityCard(card, options.maxMatrixMessageBytes, measure, this.#threaded)],
         () => options.queue.fail("delivery"),
       ),
     });
@@ -71,7 +62,7 @@ export class SessionOutput {
       sink: renderOutput(
         options.queue.messages,
         (content) => {
-          options.onAnswer?.(content.text);
+          options.queue.answer(content.text);
           return renderMatrixTextChunks(content.text, options.maxMatrixMessageBytes, measure);
         },
         () => options.queue.fail("delivery"),

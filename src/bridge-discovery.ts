@@ -36,7 +36,7 @@ function permission(state: RoomState, userId: string): { power: number; required
 function desiredChange(state: RoomState, config: MatrixConfig, roomId: string): Record<string, unknown> | undefined {
   const event = state.find((candidate) => candidate.type === advertisement && candidate.state_key === config.userId);
   const content = event?.sender === config.userId && isRecord(event.content) ? event.content : {};
-  if (config.advertise === false || !config.allowedRooms.includes(roomId)) {
+  if (!config.allowedRooms.includes(roomId)) {
     return Object.keys(content).length > 0 ? {} : undefined;
   }
   if (

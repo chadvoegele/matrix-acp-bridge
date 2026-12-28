@@ -62,7 +62,6 @@ export interface AcpToolCallUpdate {
   readonly status?: string;
   readonly content?: readonly AcpToolContent[];
   readonly contentCut?: boolean;
-  readonly unsupportedContent?: boolean;
   readonly activityCut?: boolean;
   readonly locations?: readonly {
     readonly path: string;
@@ -191,7 +190,7 @@ function toolContent(
   budget: ActivityBudget,
 ): { content: readonly AcpToolContent[]; cut: boolean } | undefined {
   if (!Array.isArray(value)) return undefined;
-  let cut = value.length > 32;
+  let cut = false;
   const content = value.slice(0, 32).flatMap((entry: unknown): AcpToolContent[] => {
     if (!isRecord(entry)) return [];
     if (entry.type === "content" && isRecord(entry.content) && entry.content.type === "text") {
@@ -224,7 +223,7 @@ function toolContent(
     }
     return [];
   });
-  return { content, cut };
+  return { content, cut: cut || content.length < value.length };
 }
 
 function toolLocations(value: unknown, budget: ActivityBudget): AcpToolCallUpdate["locations"] {
@@ -369,9 +368,6 @@ export function normalizeAcpUpdateNotification(parameters: unknown): AcpUpdate |
         ? {}
         : {
             content: content.content,
-            ...(Array.isArray(update.content) && content.content.length < Math.min(32, update.content.length)
-              ? { unsupportedContent: true }
-              : {}),
             ...(content.cut ? { contentCut: true } : {}),
           }),
       ...(locations === undefined ? {} : { locations }),

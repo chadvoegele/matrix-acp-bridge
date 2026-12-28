@@ -1,12 +1,17 @@
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { createRequire } from "node:module";
 import test from "node:test";
-import { Ajv2020 } from "ajv/dist/2020.js";
+import { z } from "zod";
 import { AcpToolModel } from "./acp-activity.js";
 import { normalizeAcpUpdateNotification } from "./acp-activity-update.js";
-import { renderActivityCard } from "./acp-activity-rendering.js";
-import { activitySnapshot } from "./activity-snapshot.js";
+import { renderActivityCard, renderActivitySnapshot } from "./acp-activity-rendering.js";
+import { activitySnapshot, type ActivitySnapshot } from "./activity-snapshot.js";
 import { matrixHtmlContent, matrixHtmlEditContentBytes, type MatrixHtmlBody } from "./matrix-message-content.js";
+
+const schema = createRequire(import.meta.url)("@agentclientprotocol/sdk/schema/schema.json") as {
+  $defs: Record<string, z.core.JSONSchema.JSONSchema>;
+};
+const sessionUpdate = z.fromJSONSchema({ $defs: schema.$defs, $ref: "#/$defs/SessionUpdate" });
 
 const routing = { threadRootEventId: "$root" };
 
@@ -14,15 +19,32 @@ function measure(body: MatrixHtmlBody) {
   return matrixHtmlEditContentBytes({ ...body, ...routing });
 }
 
+function checkPublishedCard(rendered: MatrixHtmlBody, collapsed: boolean, limit: number) {
+  for (const target of [undefined, "$card"]) {
+    const wire = matrixHtmlContent({ ...rendered, ...routing }, target);
+    const json = JSON.stringify(wire);
+    assert.ok(Buffer.byteLength(json) <= limit);
+    assert.doesNotMatch(json, /private|rawInput|rawOutput|terminalId|�/);
+    const content = JSON.parse(json) as Record<string, unknown>;
+    const replacement = (target ? content["m.new_content"] : content) as Record<string, unknown>;
+    const activity = replacement["me.voegele.acp.activity"] as ActivitySnapshot;
+    for (const call of activity.updates) sessionUpdate.parse(call);
+    const replay = renderActivitySnapshot(activity, collapsed);
+    assert.equal(replay.body, replacement.body);
+    assert.equal(replay.formattedBody, replacement.formatted_body);
+  }
+}
+
 const start = { sessionId: "s", kind: "tool_call", toolCallId: "read", title: "File", toolKind: "read" } as const;
 const patch = { ...start, kind: "tool_call_update" } as const;
 
-void test("full snapshots project only display fields and validate against SDK 1.3.0 SessionUpdate", () => {
-  const sdk = "node_modules/@agentclientprotocol/sdk/";
-  assert.equal((JSON.parse(readFileSync(`${sdk}package.json`, "utf8")) as { version: string }).version, "1.3.0");
-  const ajv = new Ajv2020({ strict: false, validateFormats: false });
-  ajv.addSchema(JSON.parse(readFileSync(`${sdk}schema/schema.json`, "utf8")) as object, "acp");
-  const validate = ajv.getSchema("acp#/$defs/SessionUpdate")!;
+void test("SDK SessionUpdate rejects invalid tool status", () => {
+  const call = { sessionUpdate: "tool_call", toolCallId: "read", title: "File", kind: "read" };
+  sessionUpdate.parse({ ...call, status: "pending" });
+  assert.throws(() => sessionUpdate.parse({ ...call, status: "unknown" }), z.ZodError);
+});
+
+void test("full snapshots project only display fields and validate against SDK SessionUpdate", () => {
   const model = new AcpToolModel();
   const normalized = normalizeAcpUpdateNotification({
     sessionId: "s",
@@ -52,17 +74,21 @@ void test("full snapshots project only display fields and validate against SDK 1
     toolCallId: "run",
     toolKind: "execute",
     content: [{ type: "terminal", terminalId: "private-id" }],
-    terminalOutput: { data: "😀".repeat(3000) + "end" },
+    terminalOutput: { data: "😀".repeat(3000) },
   });
+  model.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "run", terminalOutput: { data: "end" } });
   const card = { events: model.events, collapsed: true };
   const rendered = renderActivityCard(card, 32_768, measure);
   const activity = rendered.activity!;
-  assert.deepEqual(activity, renderActivityCard({ ...card, collapsed: false }, 32_768, measure).activity);
+  const expanded = renderActivityCard({ ...card, collapsed: false }, 32_768, measure);
+  assert.deepEqual(activity, expanded.activity);
+  checkPublishedCard(rendered, true, 32_768);
+  checkPublishedCard(expanded, false, 32_768);
   assert.equal(activity.protocolVersion, 1);
   assert.equal(activity.updates.length, 3);
   for (const update of activity.updates) {
     assert.equal(update.sessionUpdate, "tool_call");
-    assert.ok(validate(update), ajv.errorsText(validate.errors));
+    sessionUpdate.parse(update);
   }
   assert.deepEqual(activity.updates[0], {
     sessionUpdate: "tool_call",
@@ -86,7 +112,28 @@ void test("full snapshots project only display fields and validate against SDK 1
   assert.ok(!("me.voegele.acp.activity" in matrixHtmlContent(rendered)));
 });
 
-void test("omit the entire extension for mixed, duplicate, unsupported and incomplete cards", () => {
+void test("explicit clears replace arrays without changing earlier snapshots or exposing room details", () => {
+  const model = new AcpToolModel();
+  model.accept({
+    ...start,
+    locations: [{ path: "public" }],
+    content: [{ type: "content", text: "result" }],
+    rawInput: { path: "private" },
+    rawOutput: { content: [{ text: "private" }] },
+  });
+  const card = { events: model.events, collapsed: false };
+  const before = renderActivityCard(card, 4096, measure);
+  model.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "read", content: [], locations: [] });
+  const after = renderActivityCard(card, 4096, measure);
+  assert.match(before.body, /public.*result/s);
+  assert.doesNotMatch(after.body, /public|result/);
+  assert.deepEqual(after.activity?.updates[0]?.content, []);
+  assert.deepEqual(after.activity?.updates[0]?.locations, []);
+  checkPublishedCard(before, false, 4096);
+  checkPublishedCard(after, false, 4096);
+});
+
+void test("omit the entire extension for mixed, duplicate, invalid and incomplete cards", () => {
   const model = new AcpToolModel();
   const first = model.accept(start)!;
   assert.equal(activitySnapshot([]), undefined);
@@ -101,15 +148,53 @@ void test("omit the entire extension for mixed, duplicate, unsupported and incom
     content: [{ type: "diff", path: "file", newText: "new" }],
   });
   assert.equal(activitySnapshot(model.events), undefined);
-  const unsupported = normalizeAcpUpdateNotification({
-    sessionId: "s",
-    update: { sessionUpdate: "tool_call_update", toolCallId: "second", content: [{ type: "image" }] },
-  });
-  assert.ok(unsupported?.kind === "tool_call_update");
-  model.accept(unsupported);
-  assert.equal(activitySnapshot(model.events), undefined);
   model.accept({ ...patch, toolCallId: "second", content: [], locations: [] });
   assert.equal(activitySnapshot([first, second])?.updates.length, 2);
+});
+
+function text(value: string) {
+  return { type: "content", content: { type: "text", text: value } };
+}
+
+void test("unsupported blocks truncate only their call until replacement, including on edits", () => {
+  const model = new AcpToolModel();
+  model.accept(start);
+  model.accept({ ...start, toolCallId: "sibling" });
+  const image = { type: "content", content: { type: "image", data: "private-image", mimeType: "image/png" } };
+  const edit = (fields: object) => {
+    const update = normalizeAcpUpdateNotification({
+      sessionId: "s",
+      update: { sessionUpdate: "tool_call_update", toolCallId: "read", ...fields },
+    });
+    assert.ok(update?.kind === "tool_call_update");
+    model.accept(update);
+    const rendered = renderActivityCard({ events: model.events, collapsed: false }, 8192, measure);
+    const wire = matrixHtmlContent({ ...rendered, ...routing }, "$card");
+    assert.doesNotMatch(JSON.stringify(wire), /private-image/);
+    const calls = rendered.activity!.updates;
+    assert.deepEqual(
+      calls.map((call) => call.toolCallId),
+      ["read", "sibling"],
+    );
+    assert.equal(calls[1]?._meta, undefined);
+    for (const call of calls) sessionUpdate.parse(call);
+    return rendered;
+  };
+  const mixed = edit({ content: [text("first"), image, text("last")] });
+  assert.deepEqual(mixed.activity?.updates[0]?.content, [text("first"), text("last")]);
+  assert.match(mixed.body, /first.*last/s);
+  const only = edit({ content: [image] });
+  const running = edit({ status: "in_progress" });
+  assert.equal(running.activity?.updates[0]?.title, "File");
+  assert.equal(running.activity?.updates[0]?.status, "in_progress");
+  assert.equal(running.activity?.updates[0]?.content?.length ?? 0, 0);
+  for (const card of [mixed, only, running]) {
+    assert.deepEqual(card.activity?.updates[0]?._meta, { "me.voegele.acp": { truncated: true } });
+    assert.equal(card.body.match(/truncated/g)?.length, 1);
+    assert.equal(card.formattedBody.match(/truncated/g)?.length, 1);
+  }
+  const replaced = edit({ content: [text("complete")] });
+  assert.doesNotMatch(JSON.stringify(replaced), /truncated/);
 });
 
 void test("bounded edits retain tool identity, flag clipped details and omit oversized identities", () => {
@@ -118,6 +203,7 @@ void test("bounded edits retain tool identity, flag clipped details and omit ove
   const card = { events: model.events, collapsed: true };
   const rendered = renderActivityCard(card, 4096, measure);
   assert.ok(measure(rendered) <= 4096);
+  checkPublishedCard(rendered, true, 4096);
   assert.equal(rendered.activity?.updates[0]?.toolCallId, "read");
   assert.ok(rendered.activity.updates[0]._meta);
   assert.match(rendered.formattedBody, /truncated/);

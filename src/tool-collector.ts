@@ -26,8 +26,6 @@ export class ToolCollector {
 
   readonly #options: ToolCollectorOptions;
 
-  #sequence = 0;
-
   #stopped = false;
 
   constructor(options: ToolCollectorOptions) {
@@ -53,17 +51,16 @@ export class ToolCollector {
         this.#options.onCapacity();
         return;
       }
-      const id = event.toolCallId === undefined ? `anonymous:${this.#sequence++}` : `identified:${event.toolCallId}`;
-      const toolCallId = event.toolCallId?.trim() ? event.toolCallId : crypto.randomUUID();
+      const id = `identified:${event.call.toolCallId}`;
       const scheduler = new PublicationScheduler(
         this.#options.settings,
-        () => this.#options.sink.flush(id, { ...event, toolCallId }),
+        () => this.#options.sink.flush(id, { ...event }),
         this.#options.clock,
       );
       state = { id, scheduler };
       this.#states.set(event, state);
     }
-    const terminal = event.status === "completed" || event.status === "failed";
+    const terminal = event.call.status === "completed" || event.call.status === "failed";
     const bytes =
       Buffer.byteLength(update.terminalOutput?.data ?? "") + Buffer.byteLength(JSON.stringify(update.content ?? []));
     state.scheduler.change(bytes);

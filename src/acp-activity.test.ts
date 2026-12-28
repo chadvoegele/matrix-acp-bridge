@@ -320,7 +320,7 @@ void test("terminal output streams a bounded recent tail and keeps status", () =
   model.accept(update({ terminalOutput: { data: "beta\n" } }));
   model.accept(update({ status: "completed", terminalExit: { exitCode: 0 } }));
   assert.match(renderAcpActivity(event).body, /alpha\nbeta\n/);
-  assert.equal(event.terminalBytes, 11);
+  assert.deepEqual(event.call.content, [{ type: "content", content: { type: "text", text: "alpha\nbeta\n" } }]);
   assert.equal(model.events.length, 1);
   model.accept(update({ status: "failed" }));
   assert.match(renderAcpActivity(event).formattedBody, /#C00000/);
@@ -343,10 +343,10 @@ void test("long command and output have separate clickable summaries, exact caps
   assert.doesNotMatch(rendered.formattedBody, /<script>/);
   assert.equal(rendered.formattedBody.includes("\u001B"), false);
   assert.match(rendered.body, /TAIL \(truncated\)$/);
-  assert.ok(Buffer.byteLength(firstTool(model).terminalHead, "utf8") <= 6144);
-  assert.ok(Buffer.byteLength(firstTool(model).terminalTail, "utf8") <= 2048);
   assert.match(rendered.formattedBody, /TAIL<\/code><\/pre>/);
-  assert.equal(firstTool(model).terminalSmall, "");
+  const block = firstTool(model).call.content?.[0];
+  assert.ok(block?.type === "content");
+  assert.ok(Buffer.byteLength(block.content.text) <= ACTIVITY_RESULT_DETAIL_BYTES);
 
   const exact = new AcpToolModel();
   exact.accept(tool({ rawInput: { path: "file" } }));
@@ -444,9 +444,9 @@ void test("streamed short lines and a large first chunk remain bounded", () => {
   model.accept(tool({ title: "run", toolKind: "execute" }));
   const event = firstTool(model);
   model.accept(update({ terminalOutput: { data: "x\n".repeat(50_000) } }));
-  assert.equal(event.terminalSmall, "");
-  assert.equal(Buffer.byteLength(event.terminalHead, "utf8"), 6142);
-  assert.equal(Buffer.byteLength(event.terminalTail, "utf8"), 2048);
+  const block = event.call.content?.[0];
+  assert.ok(block?.type === "content");
+  assert.equal(block.content.text, `${"x\n".repeat(3071)}\n\n${"x\n".repeat(1024)}`);
   model.accept(update({ terminalOutput: { data: "LATEST\n" } }));
   assert.match(renderAcpActivity(event).body, /LATEST\n \(truncated\)$/);
   assert.ok(renderAcpActivity(event).formattedBody.length < 35_000);
@@ -465,7 +465,7 @@ void test("terminal head and tail fit together without clipping the final bytes"
   );
   const event = firstTool(model);
   const rendered = renderAcpActivity(event);
-  assert.equal(event.terminalBytes, 12_023);
+  assert.ok(event.call._meta?.["me.voegele.acp"].truncated);
   assert.match(rendered.formattedBody, /FIRST_OUTPUT/);
   assert.match(rendered.formattedBody, /LAST_OUTPUT<\/code><\/pre>/);
 });
@@ -541,6 +541,7 @@ void test("codemode bounds Unicode source, marks truncation and fits Matrix edit
       { events: model.events, collapsed: false },
       maxMessageBytes,
       matrixHtmlEditContentBytes,
+      false,
     );
     assert.match(rendered.body, /truncated/);
     assert.doesNotMatch(rendered.body, /�/);

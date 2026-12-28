@@ -386,35 +386,26 @@ function discoveryClient() {
   return { client, settings, ads, writes };
 }
 
-void test("daemon reconciles its own state on config changes, not on disconnect or crypto setup", async () => {
+void test("daemon automatically advertises allowed rooms and reconciles routing on startup, except during crypto setup", async () => {
   const scenarios: Array<{
     existing?: Record<string, unknown> | undefined;
     expected?: Record<string, unknown> | undefined;
     sender?: string;
     mode?: MatrixConfig["responseMode"];
-    advertise?: boolean;
     intakeEnabled?: boolean;
   }> = [
     { existing: undefined, expected: threadAd },
     { existing: threadAd, expected: undefined },
     { existing: threadAd, sender: ALICE, expected: threadAd },
     { existing: threadAd, mode: "room", expected: { version: 1, response_mode: "room" } },
-    { existing: threadAd, advertise: false, expected: {} },
-    { existing: {}, advertise: false, expected: undefined },
+    { existing: {}, expected: threadAd },
     { existing: undefined, intakeEnabled: false, expected: undefined },
   ];
-  for (const {
-    existing,
-    expected,
-    sender = BRIDGE_USER_ID,
-    mode = "thread",
-    advertise = true,
-    intakeEnabled = true,
-  } of scenarios) {
+  for (const { existing, expected, sender = BRIDGE_USER_ID, mode = "thread", intakeEnabled = true } of scenarios) {
     const { client, settings, ads, writes } = discoveryClient();
     settings.power = 50;
     if (existing) ads.set(ROOM_ID, event({ sender, content: existing }));
-    const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: mode, advertise }, "token", { client });
+    const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: mode }, "token", { client });
     await adapter.start({ intakeEnabled });
     await adapter.stop();
     assert.deepEqual(writes, expected ? [[ROOM_ID, discoveryType, expected, BRIDGE_USER_ID]] : []);
@@ -439,6 +430,10 @@ void test("removed rooms withdraw only existing self-authored state", async () =
   client.rooms.set(OTHER_ROOM_ID, room(OTHER_ROOM_ID));
   ads.set(OTHER_ROOM_ID, event({ sender: BRIDGE_USER_ID, content: threadAd }));
   client.rooms.set("!unrelated:example.org", room("!unrelated:example.org"));
+  client.rooms.set("!foreign:example.org", room("!foreign:example.org"));
+  ads.set("!foreign:example.org", event({ sender: ALICE, content: threadAd }));
+  client.rooms.set("!empty:example.org", room("!empty:example.org"));
+  ads.set("!empty:example.org", event({ sender: BRIDGE_USER_ID, content: {} }));
   const adapter = createMatrixClientAdapter({ ...CONFIG, responseMode: "thread" }, "token", { client });
   await adapter.start();
   assert.deepEqual(writes, [[OTHER_ROOM_ID, discoveryType, {}, BRIDGE_USER_ID]]);
@@ -1129,6 +1124,12 @@ void test("real SDK keeps runtime retry ownership through three failed syncs aft
           state_key: BRIDGE_USER_ID,
           content: { membership: "join" },
         },
+        {
+          type: discoveryType,
+          state_key: BRIDGE_USER_ID,
+          sender: BRIDGE_USER_ID,
+          content: { version: 1, response_mode: CONFIG.responseMode },
+        },
       ]);
     }
     if (url.pathname.endsWith("/sync")) {
@@ -1180,7 +1181,7 @@ void test("real SDK keeps runtime retry ownership through three failed syncs aft
         readonly event: string;
         readonly fields: DiagnosticFields;
       }> = [];
-      const adapter = createMatrixClientAdapter({ ...CONFIG, advertise: false }, "runtime-test-token", {
+      const adapter = createMatrixClientAdapter(CONFIG, "runtime-test-token", {
         diagnostics: captureDiagnostics(records),
       });
       const fatal: FatalErrorRecord[] = [];

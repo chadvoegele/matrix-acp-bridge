@@ -98,26 +98,24 @@ max_catchup_age_seconds = 900
 max_catchup_events_per_room = 4
 ```
 
-## Room discovery
+## ACP-native events
 
-Use a dedicated Matrix account per bridge configuration. On daemon startup the bridge checks joined room state. In each allowed room it publishes `me.voegele.acp.bridge` under its own Matrix user ID, for example `{"version":1,"response_mode":"thread"}`. This state is public to room members even in encrypted rooms. It contains no conversation data. Discovery never grants permission to prompt the agent.
+The bridge automatically advertises in each allowed room. The room state event
+`me.voegele.acp.bridge` uses the bridge’s Matrix user ID as its state key and
+contains `version` (1) and `response_mode` (`room` or `thread`). Room members
+can read this state even in encrypted rooms. Discovery does not grant permission
+to prompt the agent.
 
-Restart after changing `matrix.response_mode` or `matrix.allowed_rooms`. The bridge replaces changed modes, skips matching state and withdraws its own advertisements in removed rooms with `{}`. Stopping the daemon alone leaves discovery intact. To decommission the account, set `advertise = false` under `[matrix]`, restart while still joined, verify empty state or `bridge-withdrawn` for each previous advertisement, then stop and leave. Chat in allowed rooms remains enabled during withdrawal.
+In `thread` mode, ACP-aware Matrix clients can read two fields on replies:
 
-If `bridge-discovery-denied` appears, check the logged room and required power. The event threshold overrides `state_default` (normally 50). If needed, a room administrator can merge `"me.voegele.acp.bridge": 0` into the existing `events` map in `m.room.power_levels`, preserving all other fields and thresholds. This permits **all members at level 0 or higher** to send this event type. The bridge never changes permissions. It retries pending writes on power changes or restart. Ordinary chat continues without discovery.
+- `me.voegele.acp.session` gives the conversation title, public summary or
+  labeled excerpt, status and revision. Clients can build a conversation list
+  from the latest replies without scanning thread history.
+- `me.voegele.acp.activity` on supported tool cards contains the card’s merged
+  ACP tool calls in `updates`. Each snapshot replaces the previous one.
 
-## Thread replies
-
-In `thread` mode the bridge publishes standard Matrix text and HTML. `body` preserves Markdown source. Each agent reply carries `me.voegele.acp.session` (version 1): a persisted revision, title, public summary or labeled excerpt, and turn status. A refused root has status `rejected`; administrative notices and rejected follow-ups do not change the conversation.
-
-```text
-ACP updates → text or tool collector → bounded rendering → per-session queue → Matrix SDK
-             public metadata → persisted revision ────────────────┘
-```
-
-Tool cards add `me.voegele.acp.activity` (ACP 1), a complete list of merged tool calls. Thread replies omit private thoughts and raw tool inputs and outputs. Unsupported cards use ordinary text and HTML. Edits target the original event and put the fields only in `m.new_content`. Late metadata updates reuse the current reply rather than posting an extra message.
-
-The bridge measures serialized UTF-8 including routing, HTML, extensions and edit fallback. It splits new cards and shortens growing results with a truncation marker. Required encryption caps the configured content budget at 32,768 bytes to leave room for Megolm and the Matrix envelope. The SDK encrypts the complete message, including replacements.
+Edits carry the replacement fields in `m.new_content`. Other clients display
+standard Matrix text and HTML.
 
 ## Encryption Setup
 

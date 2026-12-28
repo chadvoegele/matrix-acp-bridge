@@ -1,3 +1,7 @@
+import type { BridgeStateStore } from "./bridge-state.js";
+import { reservedSessionBytes, type MatrixOutputRouting } from "./matrix-message-content.js";
+import type { ConversationIdentity } from "./conversation-identity.js";
+import type { SessionStore } from "./session-store.js";
 import { isRecord } from "./object-validation.js";
 
 export interface SessionSnapshot {
@@ -73,11 +77,43 @@ export function isStoredSnapshot(value: unknown): value is SessionSnapshot {
   );
 }
 
+interface ThreadStorage {
+  readonly sessions: SessionStore;
+  readonly state: BridgeStateStore | undefined;
+  readonly loadSession: boolean;
+  readonly onFailure: () => void;
+}
+
 /** One thread, independent of whether the agent can reload its ACP session. */
 export class ThreadSnapshots {
   #current: SessionSnapshot | undefined;
 
   #explicitSummary = false;
+
+  #onChange: (() => void) | undefined;
+
+  static open(
+    identity: Extract<ConversationIdentity, { kind: "thread" }>,
+    routing: MatrixOutputRouting,
+    limit: number,
+    { sessions, state, loadSession, onFailure }: ThreadStorage,
+  ): ThreadSnapshots {
+    const previous = state?.getConversationRecord(identity) ?? sessions.getConversationRecord(identity);
+    return new ThreadSnapshots(
+      previous?.kind === "thread" ? previous.snapshot : undefined,
+      async (snapshot) => {
+        try {
+          const sessionId = sessions.getConversationRecord(identity)?.sessionId;
+          sessions.setConversationRecord({ ...identity, snapshot, ...(sessionId ? { sessionId } : {}) });
+          const durableId = loadSession ? (sessionId ?? state?.getConversationRecord(identity)?.sessionId) : undefined;
+          await state?.setConversationRecord({ ...identity, snapshot, ...(durableId ? { sessionId: durableId } : {}) });
+        } catch {
+          onFailure();
+        }
+      },
+      reservedSessionBytes(routing, limit),
+    );
+  }
 
   #ready = Promise.resolve();
 
@@ -99,22 +135,37 @@ export class ThreadSnapshots {
     return this.#current;
   }
 
-  get ready(): Promise<void> {
-    return this.#ready;
+  onChange(listener: () => void): () => void {
+    this.#onChange = listener;
+    return () => {
+      if (this.#onChange === listener) this.#onChange = undefined;
+    };
   }
 
-  start(prompt: string): void {
+  async persisted(): Promise<SessionSnapshot | undefined> {
+    for (;;) {
+      const snapshot = this.#current;
+      await this.#ready;
+      if (snapshot === this.#current) return snapshot;
+    }
+  }
+
+  start(prompt: string): Promise<void> {
     this.#explicitSummary = false;
     this.#change(
       "active",
       this.#current?.title ?? promptTitle(prompt),
       this.#current?.summary ?? excerpt(`Prompt: ${prompt.trim()}`, 180),
     );
+    return this.#ready;
   }
 
-  finish(): void {
-    const previous = this.#current;
-    if (previous) this.#change("idle", previous.title, previous.summary);
+  finish(pendingAnswer = ""): Promise<void> {
+    if (this.#current?.status === "active") {
+      this.answer(pendingAnswer);
+      this.#change("idle", this.#current.title, this.#current.summary);
+    }
+    return this.#ready;
   }
 
   answer(text: string): void {
@@ -140,7 +191,9 @@ export class ThreadSnapshots {
     if (previous?.status === status && previous.title === title && previous.summary === summary) return;
     const revision = (previous?.revision ?? 0) + 1;
     if (!Number.isSafeInteger(revision)) throw new RangeError("session revision exhausted");
-    this.#current = Object.freeze({ version: 1, revision, status, title, summary });
-    this.#ready = this.#save(this.#current);
+    const snapshot = Object.freeze({ version: 1, revision, status, title, summary });
+    this.#current = snapshot;
+    this.#ready = this.#ready.then(() => this.#save(snapshot));
+    this.#onChange?.();
   }
 }

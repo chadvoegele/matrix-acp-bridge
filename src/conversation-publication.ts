@@ -5,6 +5,8 @@ import { matrixHtml } from "./matrix-html.js";
 import {
   matrixHtmlContentBytes,
   matrixHtmlEditContentBytes,
+  replySession,
+  reservedSessionBytes,
   type MatrixHtmlBody,
   type MatrixOutputRouting,
 } from "./matrix-message-content.js";
@@ -70,11 +72,9 @@ export class ConversationPublication {
 
   #refresh = false;
 
-  refreshSnapshot(): void {
-    if (this.#stopped || !this.#options.snapshots) return;
-    this.#refresh = true;
-    this.#start();
-  }
+  readonly measureEdit: (part: MatrixHtmlBody) => number;
+
+  readonly threaded: boolean;
 
   #episode: { recoveredAt: number | undefined; dropped: number; notified: boolean } | undefined;
 
@@ -92,6 +92,25 @@ export class ConversationPublication {
     this.#options = options;
     this.messages = this.#bind("text");
     this.cards = this.#bind("activity");
+    this.threaded = options.routing?.threadRootEventId !== undefined;
+    const reserve = reservedSessionBytes(options.routing ?? {}, options.maxMatrixMessageBytes);
+    this.measureEdit = (part) => reserve + matrixHtmlEditContentBytes({ ...part, ...options.routing });
+    if (options.snapshots) {
+      this.onStop(
+        options.snapshots.onChange(() => {
+          this.#refresh = true;
+          this.#start();
+        }),
+      );
+    }
+  }
+
+  answer(text: string): void {
+    this.#options.snapshots?.answer(text);
+  }
+
+  metadata(title?: string, summary?: string): void {
+    this.#options.snapshots?.metadata(title, summary);
   }
 
   get pendingCount(): number {
@@ -232,7 +251,7 @@ export class ConversationPublication {
         const episode = this.#episode;
         if (episode === undefined || episode.notified) return;
         episode.notified = true;
-        await this.#deliver(this.#createCapacityNotice());
+        await this.#publishCapacityNotice();
         continue;
       }
       this.#active = publication.state;
@@ -242,17 +261,16 @@ export class ConversationPublication {
     }
   }
 
-  #createCapacityNotice(): Publication {
+  async #publishCapacityNotice(): Promise<void> {
     const notice = "Agent output exceeded capacity. Dropping messages to Matrix until capacity is available.";
-    return {
-      emitter: "text",
-      id: "capacity-notice",
-      initial: false,
-      state: { parts: [], finishing: true },
-      parts: renderMatrixTextChunks(notice, this.#options.maxMatrixMessageBytes, (part) =>
-        matrixHtmlEditContentBytes({ ...part, ...this.#options.routing }),
-      ),
-    };
+    const parts = renderMatrixTextChunks(notice, this.#options.maxMatrixMessageBytes, (part) =>
+      matrixHtmlEditContentBytes({ ...part, ...this.#options.routing }),
+    );
+    for (const [partIndex, part] of parts.entries()) {
+      if (this.#stopped) return;
+      const eventId = await this.#options.publish("text", { ...part, id: "capacity-notice", partIndex });
+      if (!eventId) throw new Error("capacity notice publication failed");
+    }
   }
 
   #reportRecovery(): void {
@@ -270,17 +288,22 @@ export class ConversationPublication {
   async #publish(emitter: Emitter, message: MatrixOutputPublication): Promise<MatrixEventId | undefined> {
     const snapshots = this.#options.snapshots;
     if (!snapshots) return this.#options.publish(emitter, message);
-    const snapshot = snapshots.current;
-    await snapshots.ready;
+    const snapshot = await snapshots.persisted();
     if (this.#stopped) return;
-    if (!snapshot) return this.#options.publish(emitter, message);
-    const enriched = { ...message, snapshot };
-    const fits =
-      matrixHtmlContentBytes({ ...enriched, ...this.#options.routing }, message.targetEventId) <=
-      this.#options.maxMatrixMessageBytes;
-    if (!fits && message === this.#latest?.message) return;
-    const eventId = await this.#options.publish(emitter, fits ? enriched : message);
-    if (eventId && fits) this.#publishedSnapshot = snapshot;
+    if (message === this.#latest?.message && this.#pending.length > 0) {
+      this.#refresh = true;
+      return;
+    }
+    const fields = replySession(
+      this.#options.routing ?? {},
+      snapshot,
+      this.#options.maxMatrixMessageBytes,
+      message,
+      message.targetEventId,
+    );
+    if (!fields.snapshot && message === this.#latest?.message) return;
+    const eventId = await this.#options.publish(emitter, { ...message, ...fields });
+    if (eventId && fields.snapshot) this.#publishedSnapshot = fields.snapshot;
     if (eventId && (!message.targetEventId || message.targetEventId === this.#latest?.message.targetEventId)) {
       this.#latest = { emitter, message: { ...message, targetEventId: message.targetEventId ?? eventId } };
     }

@@ -2825,6 +2825,42 @@ void test("encrypted thread budgets preserve Markdown source and both fields on 
   await bridge.stop();
 });
 
+void test("thread errors reserve metadata on every part and finalize the pending answer", async () => {
+  const matrix = new FakeLiveMatrix();
+  const acp = new FakeAcp();
+  const limit = 1600;
+  const clock = new FakeClock();
+  acp.promptImpl = async (sessionId) => {
+    acp.emit({ sessionId, kind: "agent_message_chunk", messageId: "a", text: "Answer before failure" });
+    return { kind: "method_error", operation: "session_prompt", fatal: false, message: "Failed <&😀> ".repeat(200) };
+  };
+  const bridge = new BridgeCoordinator({
+    config: threadConfig({ maxMatrixMessageBytes: limit, maxOutputBytes: 8192 }),
+    acp,
+    matrix,
+    clock,
+  });
+  await bridge.handleTimelineEvent(event("$failed", ROOM_ONE, "Keep the title"));
+  assert.ok(matrix.sent.length > 1);
+  for (const part of matrix.sent) {
+    assert.equal(part.responseKind, "error");
+    assert.deepEqual(part.snapshot, {
+      version: 1,
+      revision: 3,
+      status: "idle",
+      title: "Keep the title",
+      summary: "Answer: Answer before failure",
+    });
+    const content = matrixHtmlContent({ ...part, body: part.content.body, formattedBody: part.formattedBody! });
+    assert.deepEqual(content["me.voegele.acp.session"], part.snapshot);
+    assert.ok(Buffer.byteLength(JSON.stringify(content)) <= limit);
+  }
+  clock.advanceBy(750);
+  await waitFor(() => matrix.html.length === 1);
+  assert.deepEqual(matrix.html[0]?.snapshot, matrix.sent[0]?.snapshot);
+  await bridge.stop();
+});
+
 void test("thread snapshots serialize idle and late metadata edits with the latest public prose", async () => {
   const matrix = new FakeLiveMatrix();
   const clock = new FakeClock();
@@ -3644,6 +3680,14 @@ void test("thread timeout cancels only its prompt, retains retry routing and lea
   clock.advanceBy(100);
   await a;
   assert.equal(timeoutAttempts.length, 2);
+  assert.deepEqual(timeoutAttempts[0]?.snapshot, {
+    version: 1,
+    revision: 3,
+    title: "a",
+    summary: "Answer: partial a",
+    status: "idle",
+  });
+  assert.deepEqual(timeoutAttempts[0]?.snapshot, timeoutAttempts[1]?.snapshot);
   assert.equal(timeoutAttempts[0]?.transactionId, timeoutAttempts[1]?.transactionId);
   assert.ok(
     timeoutAttempts.every(

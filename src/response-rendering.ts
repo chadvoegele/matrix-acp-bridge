@@ -2,7 +2,12 @@ import { createHash } from "node:crypto";
 
 import type { MatrixEventId, MatrixRoomId } from "./matrix-client.js";
 import type { AcpOutcome, AcpStopReason } from "./acp-client.js";
-import { matrixHtmlContentBytes, matrixTextContent, type MatrixOutputRouting } from "./matrix-message-content.js";
+import {
+  matrixHtmlContentBytes,
+  matrixTextContent,
+  replySession,
+  type MatrixOutputRouting,
+} from "./matrix-message-content.js";
 import { renderMatrixMultipartText, renderMatrixText } from "./matrix-text-rendering.js";
 import { packMarkdownText } from "./markdown-packing.js";
 import { markdownReferences } from "./matrix-markdown.js";
@@ -466,6 +471,7 @@ function renderFromRequest(request: RenderMatrixResponseRequest): RenderedMatrix
 
   const normalized = normalizeResponseText(request.outcome, request.maxOutputBytes);
   const routing: MatrixOutputRouting = {
+    ...replySession(request, request.snapshot, request.maxMatrixMessageBytes),
     ...(request.threadRootEventId === undefined ? {} : { threadRootEventId: request.threadRootEventId }),
     ...(request.threadInReplyToEventId === undefined ? {} : { threadInReplyToEventId: request.threadInReplyToEventId }),
   };

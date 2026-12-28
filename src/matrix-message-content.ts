@@ -83,6 +83,20 @@ export function matrixHtmlContentBytes(message: MatrixHtmlBody & MatrixOutputRou
   return Buffer.byteLength(JSON.stringify(matrixHtmlContent(message, targetEventId)), "utf8");
 }
 
+/** Direct replies are packed after enrichment; live edits already have their final body. */
+export function replySession(
+  routing: MatrixOutputRouting,
+  snapshot: SessionSnapshot | undefined,
+  limit: number,
+  rendered?: MatrixHtmlBody,
+  targetEventId?: string,
+): Pick<MatrixOutputRouting, "snapshot"> {
+  if (!routing.threadRootEventId || !snapshot) return {};
+  const body = rendered ?? { body: "", formattedBody: "<p></p>" };
+  const bytes = matrixHtmlContentBytes({ ...body, ...routing, snapshot }, targetEventId);
+  return bytes <= limit ? { snapshot } : {};
+}
+
 const maximumSnapshot: SessionSnapshot = {
   version: 1,
   revision: Number.MAX_SAFE_INTEGER,

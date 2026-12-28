@@ -689,9 +689,9 @@ void test("client activity remains Unicode-safe and visibly truncated through re
       "a".repeat(8192 - Buffer.byteLength(OUTPUT_TRUNCATION_MARKER)) + OUTPUT_TRUNCATION_MARKER,
     );
   }
-  if (tool.type === "tool")
-    assert.equal(tool.content?.[0]?.type === "content" && tool.content[0].text, "b".repeat(8190));
-  if (many.type === "tool") assert.equal(many.contentCut, true);
+  const block = tool.call.content?.[0];
+  assert.equal(block?.type === "content" && block.content.text, "b".repeat(8190));
+  assert.equal(many.call._meta?.["me.voegele.acp"].truncated, true);
   await client.close();
 });
 

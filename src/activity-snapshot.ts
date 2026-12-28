@@ -1,13 +1,8 @@
-import type { ToolKind, ToolCallStatus, ToolCallContent } from "@agentclientprotocol/sdk";
-import {
-  ACTIVITY_RESULT_DETAIL_BYTES,
-  boundedContent,
-  type AcpActivity,
-  type AcpToolActivity,
-} from "./acp-activity.js";
+import type { ToolCall, ToolKind, ToolCallStatus } from "@agentclientprotocol/sdk";
+import { boundedContent, boundTerminal, type AcpActivity, type DisplayToolCall } from "./acp-activity.js";
 import { takeBytes } from "./bounded-text.js";
 
-const kinds: readonly ToolKind[] = [
+const kinds = new Set<string>([
   "read",
   "edit",
   "delete",
@@ -18,80 +13,71 @@ const kinds: readonly ToolKind[] = [
   "fetch",
   "switch_mode",
   "other",
-];
-const statuses: readonly ToolCallStatus[] = ["pending", "in_progress", "completed", "failed"];
+] satisfies ToolKind[]);
+const statuses = new Set<string>(["pending", "in_progress", "completed", "failed"] satisfies ToolCallStatus[]);
+
+type PublishedToolCall = DisplayToolCall & ToolCall;
 
 export interface ActivitySnapshot {
   readonly protocolVersion: 1;
-  readonly updates: readonly NonNullable<ReturnType<typeof serializeTool>>[];
+  readonly updates: readonly PublishedToolCall[];
 }
 
-/** Reduce both representations together when an already published entry grows. */
-export function limitToolDetail(tool: AcpToolActivity, limit: number): AcpToolActivity {
-  if (limit >= ACTIVITY_RESULT_DETAIL_BYTES) return tool;
-  const bounded = boundedContent(tool.content ?? [], limit);
-  const result = { ...tool, content: bounded.content, contentCut: tool.contentCut || bounded.cut };
-  if (tool.title !== undefined) {
-    const title = takeBytes(tool.title, limit);
-    result.title = title.text;
-    result.titleCut ||= title.cut;
+function isPublishable(call: DisplayToolCall): call is PublishedToolCall {
+  return (
+    Boolean(call.toolCallId.trim()) &&
+    kinds.has(call.kind) &&
+    statuses.has(call.status) &&
+    !call.content?.some(
+      (block) => block.type === "diff" && (block.oldText === undefined || block.newText === undefined),
+    )
+  );
+}
+
+/** Shrink the source of all three representations together when an existing card grows. */
+function limitToolDetail(call: DisplayToolCall, limit: number): DisplayToolCall {
+  const title = takeBytes(call.title, limit);
+  const result = { ...call, title: title.text };
+  let cut = title.cut;
+  if (call.locations) {
+    let left = limit;
+    result.locations = [];
+    for (const location of call.locations) {
+      const path = takeBytes(location.path, left);
+      if (path.cut) {
+        cut = true;
+        break;
+      }
+      result.locations.push(location);
+      left -= Buffer.byteLength(location.path);
+    }
   }
-  if (tool.terminalBytes > limit) {
-    const head = takeBytes(tool.terminalHead || tool.terminalSmall, Math.floor(limit * 0.75)).text;
-    const tail = takeBytes(tool.terminalTail, Math.floor(limit * 0.25), true).text;
-    result.terminalSmall = `${head}\n\n${tail}`;
-    result.terminalBytes = Buffer.byteLength(result.terminalSmall);
-    result.contentCut = true;
+  if (call.content) {
+    const single = call.content.length === 1 ? call.content[0] : undefined;
+    if (call.kind === "execute" && single?.type === "content" && Buffer.byteLength(single.content.text) > limit) {
+      result.content = [
+        { type: "content", content: { type: "text", text: boundTerminal(single.content.text, limit) } },
+      ];
+      cut = true;
+    } else {
+      const bounded = boundedContent(call.content, limit);
+      result.content = bounded.content;
+      cut ||= bounded.cut;
+    }
   }
+  if (cut) result._meta = { "me.voegele.acp": { truncated: true } };
   return result;
 }
 
-function serializeTool(tool: AcpToolActivity) {
-  const { toolCallId, locations } = tool;
-  const kind = kinds.find((value) => value === (tool.toolKind ?? "other"));
-  const status = statuses.find((value) => value === tool.status);
-  if (
-    !toolCallId?.trim() ||
-    !kind ||
-    !status ||
-    tool.unsupportedContent ||
-    (tool.terminalReference && !tool.terminalBytes)
-  )
-    return;
-  const content: ToolCallContent[] = [];
-  for (const item of tool.content ?? []) {
-    if (item.type === "content") content.push({ type: "content", content: { type: "text", text: item.text } });
-    else if (item.type === "diff" && item.newText !== undefined && item.oldText !== undefined) {
-      content.push({ type: "diff", path: item.path, oldText: item.oldText, newText: item.newText });
-    } else return;
-  }
-  const over = tool.terminalBytes > ACTIVITY_RESULT_DETAIL_BYTES;
-  if (tool.terminalBytes) {
-    const text = over ? `${tool.terminalHead}\n\n${tool.terminalTail}` : tool.terminalSmall;
-    content.push({ type: "content", content: { type: "text", text } });
-  }
-  const truncated = over || tool.contentCut || tool.titleCut || tool.locationsCut;
-  return {
-    sessionUpdate: "tool_call" as const,
-    toolCallId,
-    title: tool.title ?? "Tool",
-    kind,
-    status,
-    ...(locations?.length ? { locations } : {}),
-    ...(content.length > 0 ? { content } : {}),
-    ...(truncated ? { _meta: { "me.voegele.acp": { truncated: true } } } : {}),
-  };
-}
-
-export function activitySnapshot(events: readonly AcpActivity[]): ActivitySnapshot | undefined {
-  const updates = [];
+export function activitySnapshot(events: readonly AcpActivity[], limit?: number): ActivitySnapshot | undefined {
+  const updates: PublishedToolCall[] = [];
   const ids = new Set<string>();
   for (const event of events) {
     if (event.type !== "tool") return;
-    const update = serializeTool(event);
-    if (!update || ids.has(update.toolCallId)) return;
-    ids.add(update.toolCallId);
-    updates.push(update);
+    const call = limit === undefined ? event.call : limitToolDetail(event.call, limit);
+    if (!isPublishable(call) || ids.has(call.toolCallId)) return;
+    ids.add(call.toolCallId);
+    updates.push(call);
   }
   if (updates.length > 0) return { protocolVersion: 1, updates };
 }

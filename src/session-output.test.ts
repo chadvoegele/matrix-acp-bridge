@@ -9,13 +9,14 @@ import { ThreadSnapshots } from "./session-snapshot.js";
 import { matrixHtmlEditContentBytes } from "./matrix-message-content.js";
 import { FakeClock } from "./test-support/fake-clock.js";
 
-function createFixture(maxRetainedEvents = 20) {
+function createFixture(maxRetainedEvents = 20, routing = {}) {
   const clock = new FakeClock();
   const calls: (MatrixOutputPublication & { kind: string })[] = [];
   const failures: string[] = [];
   // eslint-disable-next-line unicorn/consistent-function-scoping -- Fixture-specific transport gate.
   let send: () => Promise<void> = () => Promise.resolve();
   const queue = new ConversationPublication({
+    routing,
     maximumPending: 20,
     maxMatrixMessageBytes: 4096,
     onFailure: (reason) => failures.push(reason),
@@ -71,7 +72,7 @@ void test("combined edit budget splits tools and an older card can publish the l
   const calls: MatrixOutputPublication[] = [];
   const routing = { threadRootEventId: "$root" };
   const snapshots = new ThreadSnapshots(undefined, async () => {});
-  snapshots.start("Root");
+  await snapshots.start("Root");
   const maxMatrixMessageBytes = 32_768;
   const queue = new ConversationPublication({
     routing,
@@ -85,7 +86,6 @@ void test("combined edit budget splits tools and an older card can publish the l
     },
   });
   const output = new SessionOutput({
-    routing,
     queue,
     maxMatrixMessageBytes,
     settings: { agentTextFlushBytes: 256, agentTextQuietMs: 100, agentTextMaxIntervalMs: 250 },
@@ -111,7 +111,6 @@ void test("combined edit budget splits tools and an older card can publish the l
   );
   const count = calls.length;
   snapshots.metadata("😀".repeat(80), "\u0001".repeat(180));
-  queue.refreshSnapshot();
   output.accept({ sessionId: "s", kind: "tool_call_update", toolCallId: "one", status: "completed" });
   await queue.waitForIdle();
   assert.equal(calls.length, count + 1);
@@ -192,7 +191,7 @@ void test("pending thought prevents card finish when its last tool ends", async 
 });
 
 void test("grouped snapshots keep anonymous IDs across invisible patches, collapse and late completion", async () => {
-  const f = createFixture();
+  const f = createFixture(20, { threadRootEventId: "$root" });
   f.tool("first");
   f.output.accept({ sessionId: "session", kind: "tool_call", title: "anonymous", status: "completed" });
   await f.queue.waitForIdle();
