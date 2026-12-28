@@ -21,6 +21,7 @@ flowchart LR
 6. encrypted messages
 7. independent conversations in Matrix threads
 8. mid-turn steering for agents that advertise support
+9. ACP-native Matrix events (`me.voegele.acp.bridge`, `me.voegele.acp.session`, `me.voegele.acp.activity`)
 
 ## Installation and verification
 
@@ -97,25 +98,6 @@ initial_sync_timeline_limit = 100
 max_catchup_age_seconds = 900
 max_catchup_events_per_room = 4
 ```
-
-## ACP-native events
-
-The bridge automatically advertises in each allowed room. The room state event
-`me.voegele.acp.bridge` uses the bridge’s Matrix user ID as its state key and
-contains `version` (1) and `response_mode` (`room` or `thread`). Room members
-can read this state even in encrypted rooms. Discovery does not grant permission
-to prompt the agent.
-
-In `thread` mode, ACP-aware Matrix clients can read two fields on replies:
-
-- `me.voegele.acp.session` gives the conversation title, public summary or
-  labeled excerpt, status and revision. Clients can build a conversation list
-  from the latest replies without scanning thread history.
-- `me.voegele.acp.activity` on supported tool cards contains the card’s merged
-  ACP tool calls in `updates`. Each snapshot replaces the previous one.
-
-Edits carry the replacement fields in `m.new_content`. Other clients display
-standard Matrix text and HTML.
 
 ## Encryption Setup
 
